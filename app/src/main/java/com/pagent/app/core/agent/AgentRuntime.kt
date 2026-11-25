@@ -1,0 +1,264 @@
+package com.pagent.app.core.agent
+
+import com.pagent.app.core.llm.ChatMessage
+import com.pagent.app.core.llm.LlmClient
+import com.pagent.app.core.llm.LlmResult
+import com.pagent.app.core.llm.ModelConfig
+import com.pagent.app.core.storage.Db
+import org.json.JSONObject
+
+interface AgentListener {
+    fun onAssistant(text: String)
+    fun onToolEvent(line: String)
+    fun onError(message: String)
+}
+
+class AgentRuntime(
+    private val db: Db,
+    private val client: LlmClient,
+    private val tools: Tools,
+    private val evolution: EvolutionEngine,
+    private val settings: com.pagent.app.core.SettingsStore? = null
+) {
+    private val maxSteps = 6
+
+    fun buildSystemPrompt(): String {
+        val sb = StringBuilder(Prompts.BASE)
+        db.currentPrompt("persona")?.takeIf { it.isNotBlank() }?.let {
+            sb.append("\n\n用户认可的人格补充规则：\n").append(it)
+        }
+        val skills = db.skills(true)
+        if (skills.isNotEmpty()) {
+            sb.append("\n\n可用技能（需要时用 skill_read 读取全文）：\n")
+            skills.forEach { sb.append("- ${it.name}：${it.description}\n") }
+        }
+        val all = tools.specs()
+        sb.append("\n\n常用工具（可直接调用）：\n")
+        all.filter { it.tier == 0 }.forEach { sb.append("- ${it.name}(${it.args})：${it.desc}\n") }
+        val extended = all.filter { it.tier > 0 }
+        if (extended.isNotEmpty()) {
+            sb.append("\n扩展工具（默认只给名称，需要时先用 tool_load 取参数再调用）：\n")
+            extended.forEach { sb.append("- ${it.name}：${it.desc.take(26)}\n") }
+        }
+        tools.dynamicSpecs().forEach { sb.append("- ${it.name}：${it.desc}\n") }
+        val taskList = com.pagent.app.core.task.TaskManager(db, client).render(12)
+        if (taskList.isNotBlank()) {
+            sb.append("\n\n当前任务清单（已按优先级排序：主动任务 > 普通任务；无依赖按输入时间排序，有依赖排在依赖任务之后）：\n")
+            sb.append(taskList)
+            sb.append("\n回答时若涉及待办，以该顺序为准；不要自行编造清单里没有的任务。")
+        }
+        val mem = db.topMemories(12)
+        if (mem.isNotEmpty()) {
+            sb.append("\n\n关于用户的已知信息（按需使用，不要全部复述）：\n")
+            mem.forEach { sb.append("- [${it.kind}] ${it.text}\n") }
+        }
+        sb.append("\n\n历史记录：每轮任务都以「任务 id + 时间 + 原始请求 + 工具调用 + 回复」存档，保留期由用户设置。" +
+            " 需要回忆以前做过什么、查过什么、结果如何时，用 history_grep 检索历史记录。")
+        sb.append("\n\n").append(Prompts.TOOL_PROTOCOL_HINT)
+        return sb.toString()
+    }
+
+    fun run(
+        cfg: ModelConfig,
+        convId: Long,
+        userText: String,
+        imageDataUrl: String?,
+        listener: AgentListener,
+        maxStepsOverride: Int? = null,
+        taskIdSupplier: (() -> Long?)? = null
+    ): Boolean = try {
+        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier)
+    } catch (e: Throwable) {
+        listener.onError("执行异常：" + (e.message ?: e.javaClass.simpleName))
+        false
+    }
+
+    private fun runInternal(
+        cfg: ModelConfig,
+        convId: Long,
+        userText: String,
+        imageDataUrl: String?,
+        listener: AgentListener,
+        maxStepsOverride: Int?,
+        taskIdSupplier: (() -> Long?)?
+    ): Boolean {
+        val limit = maxStepsOverride ?: maxSteps
+        val toolLog = StringBuilder()
+        db.addMessage(convId, "user", userText)
+        val msgs = mutableListOf<ChatMessage>()
+        msgs.add(ChatMessage("system", buildSystemPrompt()))
+        msgs.addAll(ConversationMemory.buildMessages(db, convId))
+        if (imageDataUrl != null) {
+            // 图片只在当轮首条用户消息上带，历史里的图片不再重复上传
+            for (i in msgs.indices.reversed()) {
+                if (msgs[i].role == "user") { msgs[i] = ChatMessage("user", msgs[i].text, imageDataUrl); break }
+            }
+        }
+
+        taskIdSupplier?.invoke()?.takeIf { it > 0 }?.let { tid ->
+            runCatching { db.updateTask(tid, status = "doing") }
+        }
+        var step = 0
+        var emptyRetries = 0
+        var lastToolText = ""
+        while (step < limit) {
+            val res = client.chat(cfg, msgs, imageDataUrl != null && step == 0)
+            if (res is LlmResult.Failure) {
+                listener.onError(res.message)
+                return false
+            }
+            val text = (res as LlmResult.Success).text.trim()
+            val visible = cleanText(text)
+            val call = parseToolCall(text)
+            if (call == null) {
+                val shown = visible.ifBlank { text }
+                if (shown.isBlank()) {
+                    emptyRetries++
+                    if (emptyRetries <= 2) {
+                        msgs.add(ChatMessage("assistant", text.ifBlank { "（空）" }))
+                        msgs.add(ChatMessage("user", "你刚才没有输出任何可见内容。请直接用自然语言给出答复；如果是因为工具失败无法完成，就说明失败原因。" ))
+                        step++
+                        continue
+                    }
+                    listener.onError("模型连续返回空内容，本轮没有结果，请重试或换模型")
+                    return false
+                }
+                db.addMessage(convId, "assistant", shown)
+                MemoryExtractor.extract(db, userText, shown, cfg, client)
+                val tid = taskIdSupplier?.invoke() ?: 0L
+                db.addTaskRecord(tid, userText, toolLog.toString(), shown)
+                if (tid > 0) {
+                    runCatching { db.updateTask(tid, status = "pending") }
+                    runCatching {
+                        if (com.pagent.app.core.task.TaskManager(db, client).judgeDone(cfg, tid, userText, shown)) {
+                            listener.onToolEvent("任务 #$tid 已完成，已从任务列表移除")
+                        }
+                    }
+                }
+                listener.onAssistant(shown)
+                ConversationMemory.maybeCompressAsync(db, convId, cfg, client)
+                maybeEvolve(cfg, convId)
+                return true
+            }
+            val name = call.first
+            val args = call.second
+            lastToolText = text
+            val result = if (tools.requiresConfirm(name) &&
+                !ConfirmationGate.ask(name, "需要你确认", tools.describe(name, args))
+            ) {
+                "用户未同意该操作，已取消（${name}）。不要重复尝试，改为说明需要用户手动完成。"
+            } else {
+                try { tools.execute(name, args) } catch (e: Exception) { "工具异常：${e.message}" }
+            }
+            toolLog.append("- ").append(name).append("(").append(args.toString().take(200)).append(") → ")
+                .append(result.take(600).replace("\n", " ")).append("\n")
+            val line = "$name → ${result.take(120).replace("\n", " ")}"
+            db.addMessage(convId, "tool", "[$name] $result")
+            listener.onToolEvent(line)
+            msgs.add(ChatMessage("assistant", text))
+            msgs.add(ChatMessage("user", "工具结果（$name）：\n${result.take(3000)}\n\n如果目标已经完成，不要再调用工具，直接用自然语言给出最终答复；只有确实还需要下一件工具时，才输出单行 JSON：{\"tool\":\"名称\",\"args\":{...}}。禁止使用 DSML、XML、<tool_call> 等其它调用格式。"))
+            step++
+        }
+        // 收尾：模型在最后一次工具调用后没有继续开口，强制要一个纯文本结论
+        if (lastToolText.isNotBlank()) {
+            val closing = msgs + ChatMessage(
+                "user",
+                "不要再调用任何工具。请基于以上全部工具结果，用一两句话说明最终结论或当前状态；只输出自然语言，不要 JSON。"
+            )
+            val res2 = client.chat(cfg, closing, false)
+            if (res2 is LlmResult.Success) {
+                val finalText = res2.text.trim().let { t ->
+                    // 万一它还在输出 JSON，剥掉工具行，保留其余文字
+                    val jsonLine = t.lines().map { it.trim() }.firstOrNull { it.startsWith("{") && it.endsWith("}") }
+                    if (jsonLine != null) t.lines().filter { it.trim() != jsonLine }.joinToString("\n").trim() else t
+                }
+                if (finalText.isNotBlank()) {
+                    db.addMessage(convId, "assistant", finalText)
+                    MemoryExtractor.extract(db, userText, finalText, cfg, client)
+                    val tid = taskIdSupplier?.invoke() ?: 0L
+                    db.addTaskRecord(tid, userText, toolLog.toString(), finalText)
+                    if (tid > 0) {
+                        runCatching { db.updateTask(tid, status = "pending") }
+                        runCatching {
+                            if (com.pagent.app.core.task.TaskManager(db, client).judgeDone(cfg, tid, userText, finalText)) {
+                                listener.onToolEvent("任务 #$tid 已完成，已从任务列表移除")
+                            }
+                        }
+                    }
+                    listener.onAssistant(finalText)
+                    return true
+                }
+            }
+            listener.onError("已达到单轮工具调用上限（$limit 步）")
+            return false
+        }
+        listener.onError("已达到单轮工具调用上限（$limit 步）")
+        return false
+    }
+
+    private fun maybeEvolve(cfg: ModelConfig, convId: Long) {
+        if (settings != null && !settings.evolutionEnabled) return
+        try {
+            val recent = db.messages(convId).takeLast(6).joinToString("\n") { "${it.role}: ${it.content}" }
+            evolution.reflect(cfg, recent)
+        } catch (e: Exception) {
+            // 演化失败不影响主流程
+        }
+    }
+
+    private fun parseToolCall(text: String): Pair<String, JSONObject>? {
+        // 1) 约定格式：单行 {"tool":"x","args":{...}}
+        val line = text.lines().map { it.trim() }.firstOrNull { it.startsWith("{") && it.endsWith("}") }
+        if (line != null) {
+            runCatching {
+                val obj = JSONObject(line)
+                val name = obj.optString("tool")
+                if (name.isNotBlank()) return name to (obj.optJSONObject("args") ?: JSONObject())
+            }
+        }
+        // 2) DSML（DeepSeek 新版）：<||DSML||invoke name="x"> ... <||DSML||parameter name="args">...</...parameter>
+        val dsml = Regex("""invoke\s+name=["']([A-Za-z0-9_\-]+)["']""").find(text)
+        if (dsml != null) {
+            val name = dsml.groupValues[1]
+            val args = JSONObject()
+            Regex("""parameter\s+name=["']([A-Za-z0-9_\-]+)["'][^>]*>([\s\S]*?)</""").findAll(text).forEach { m ->
+                val key = m.groupValues[1]
+                val raw = m.groupValues[2].trim()
+                if (raw.startsWith("{")) {
+                    runCatching {
+                        val inner = JSONObject(raw)
+                        val it = inner.keys()
+                        while (it.hasNext()) { val k = it.next(); args.put(k, inner.get(k)) }
+                    }
+                } else if (key != "args") {
+                    args.put(key, raw)
+                }
+            }
+            if (args.length() == 0 && name == "weather") {
+                Regex("""\{([^{}]*)\}""").find(text)?.let { m ->
+                    runCatching { JSONObject(m.value).keys().forEach { k -> args.put(k, JSONObject(m.value).get(k)) } }
+                }
+            }
+            if (name.isNotBlank()) return name to args
+        }
+        // 3) OpenAI 风格：{"name":"x","arguments":{...}}
+        val alt = Regex("""\{"name"\s*:\s*"([A-Za-z0-9_\-]+)"\s*,\s*"arguments"\s*:\s*(\{[\s\S]*?\})\s*\}""").find(text)
+        if (alt != null) {
+            return runCatching { alt.groupValues[1] to JSONObject(alt.groupValues[2]) }.getOrNull()
+        }
+        // 4) 函数式：weather({"city":"北京"})
+        val fname = Regex("""^\s*([A-Za-z0-9_\-]+)\s*\((\{.*\})\)""", RegexOption.MULTILINE).find(text)
+        if (fname != null) {
+            return runCatching { fname.groupValues[1] to JSONObject(fname.groupValues[2]) }.getOrNull()
+        }
+        return null
+    }
+
+    private fun cleanText(raw: String): String {
+        var t = raw
+        t = Regex("""<\|?\|?DSML\|?\|?[^>]*>""").replace(t, "")
+        t = t.replace("</", "").replace(">", "")
+        t = Regex("""<\|?\|?[A-Za-z]+\|?\|?>""").replace(t, "")
+        return t.trim()
+    }
+}

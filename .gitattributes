@@ -1,0 +1,5 @@
+* text=auto
+*.kt text
+*.xml text
+*.jar binary
+*.jks binary

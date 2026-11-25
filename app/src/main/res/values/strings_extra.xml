@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_desc">用于在用户主动授权后读取与发送微信会话消息，所有操作均在本机完成。</string>
+</resources>

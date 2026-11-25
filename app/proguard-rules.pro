@@ -1,0 +1,2 @@
+-dontwarn javax.mail.**
+-keep class com.pagent.app.core.** { *; }

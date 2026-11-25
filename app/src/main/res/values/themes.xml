@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.PA" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#1A2B4A</item>
+        <item name="colorPrimaryDark">#1A2B4A</item>
+        <item name="colorAccent">#C8861A</item>
+        <item name="android:statusBarColor">#1A2B4A</item>
+    </style>
+</resources>

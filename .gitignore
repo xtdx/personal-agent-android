@@ -1,0 +1,19 @@
+# Gradle / build
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+
+# 产物与密钥（严禁入库）
+*.apk
+*.aab
+keystore/
+*.jks
+*.keystore
+keystore.properties
+*.log
+.DS_Store

@@ -1,0 +1,195 @@
+package com.pagent.app
+
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import android.widget.EditText
+import com.pagent.app.platform.TaskScheduler
+import com.pagent.app.core.llm.LlmClient
+import com.pagent.app.core.storage.Db
+import com.pagent.app.core.task.TaskManager
+
+class TaskActivity : AppCompatActivity() {
+
+    private lateinit var db: Db
+    private lateinit var manager: TaskManager
+    private lateinit var container: LinearLayout
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        db = Db(this)
+        manager = TaskManager(db, LlmClient())
+
+        val scroll = ScrollView(this)
+        container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+        }
+        scroll.addView(container)
+        setContentView(scroll)
+        render()
+    }
+
+    private fun render() {
+        container.removeAllViews()
+        val ordered = manager.ordered()
+        container.addView(header("任务总览（共 ${ordered.size} 条，按执行优先级排序）"))
+
+        val proactive = ordered.filter { it.kind == "proactive" }
+        val normal = ordered.filter { it.kind != "proactive" }
+
+        container.addView(section("主动任务（高优先级，${proactive.size} 条）", Color.parseColor("#B3261E")))
+        if (proactive.isEmpty()) container.addView(hint("暂无主动任务。说“每天 8 点提醒我…”这类需求会自动进入这里。"))
+        proactive.forEachIndexed { i, t -> container.addView(row(t, i + 1)) }
+
+        container.addView(section("普通任务（${normal.size} 条）", Color.parseColor("#1A1A1A")))
+        if (normal.isEmpty()) container.addView(hint("暂无普通任务。发送新需求后会自动对账更新。"))
+        normal.forEachIndexed { i, t -> container.addView(row(t, i + 1)) }
+
+        container.addView(Button(this).apply {
+            text = "刷新"
+            setOnClickListener { render() }
+        })
+    }
+
+    private fun header(text: String) = TextView(this).apply {
+        this.text = text
+        textSize = 16f
+        setTypeface(typeface, Typeface.BOLD)
+        setPadding(0, 0, 0, 24)
+    }
+
+    private fun section(text: String, color: Int) = TextView(this).apply {
+        this.text = text
+        textSize = 15f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(color)
+        setPadding(0, 32, 0, 12)
+    }
+
+    private fun hint(text: String) = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(Color.GRAY)
+        setPadding(0, 8, 0, 8)
+    }
+
+    private fun row(t: Db.TaskRow, order: Int): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 12, 0, 12)
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val title = TextView(this).apply {
+            text = "$order. ${t.title}  〔${t.status}〕"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        box.addView(title)
+        if (t.detail.isNotBlank()) box.addView(TextView(this).apply {
+            text = t.detail.take(200); textSize = 13f; setTextColor(Color.DKGRAY)
+        })
+        if (t.deps.isNotBlank()) box.addView(TextView(this).apply {
+            text = "依赖：${t.deps}"; textSize = 12f; setTextColor(Color.parseColor("#555555"))
+        })
+        box.addView(TextView(this).apply {
+            text = if (t.triggerAt > 0) {
+                "触发：" + (if (t.repeatRule.isNotBlank()) "每天 " else "") +
+                    java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(t.triggerAt)) +
+                    "　（" + (if (t.lastRun > 0) "上次执行 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(t.lastRun)) else "尚未执行") + "）"
+            } else "触发：未设置"
+            textSize = 12f
+            setTextColor(if (t.triggerAt > 0) Color.parseColor("#0B6E4F") else Color.GRAY)
+        })
+        box.addView(TextView(this).apply {
+            text = "#${t.id}  创建于 ${java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(t.createdAt))}"
+            textSize = 11f; setTextColor(Color.GRAY)
+        })
+
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bar.addView(Button(this).apply {
+            text = "完成"
+            setOnClickListener { db.updateTask(t.id, status = "done"); render() }
+        })
+        bar.addView(Button(this).apply {
+            text = if (t.kind == "proactive") "降为普通" else "升为主动"
+            setOnClickListener {
+                db.updateTask(t.id, kind = if (t.kind == "proactive") "normal" else "proactive")
+                render()
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = "设置触发"
+            setOnClickListener {
+                val input = EditText(this@TaskActivity).apply {
+                    hint = "daily 08:00 或 2026-11-25 08:00"
+                    setText(
+                        if (t.triggerAt <= 0) "" else if (t.repeatRule.isNotBlank()) "daily " +
+                            java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA).format(java.util.Date(t.triggerAt))
+                        else java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(t.triggerAt))
+                    )
+                }
+                AlertDialog.Builder(this@TaskActivity)
+                    .setTitle("设置触发时间")
+                    .setView(input)
+                    .setPositiveButton("保存") { _, _ ->
+                        val parsed = manager.parseTrigger(input.text.toString())
+                        if (parsed == null) {
+                            android.widget.Toast.makeText(this@TaskActivity, "格式不对，示例：daily 08:00", android.widget.Toast.LENGTH_SHORT).show()
+                        } else {
+                            db.updateTask(t.id, triggerAt = parsed.first, repeatRule = parsed.second, status = "pending")
+                            TaskScheduler.schedule(this@TaskActivity, t.id, parsed.first)
+                            render()
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = "取消触发"
+            setOnClickListener {
+                TaskScheduler.cancel(this@TaskActivity, t.id)
+                db.updateTask(t.id, triggerAt = 0L, repeatRule = "")
+                render()
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = if (t.allowWrite) "后台写：允许" else "后台写：需确认"
+            setOnClickListener {
+                db.updateTask(t.id, allowWrite = !t.allowWrite)
+                render()
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = "记录"
+            setOnClickListener {
+                val recs = db.taskRecords(t.id)
+                val text = if (recs.isEmpty()) "该任务还没有执行记录" else recs.joinToString("\n\n") { r ->
+                    val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                    "〔${fmt.format(java.util.Date(r.createdAt))}〕\n请求：${r.request.take(120)}\n" +
+                        (if (r.toolLog.isBlank()) "" else "工具：${r.toolLog.take(500)}\n") +
+                        "回复：${r.reply.take(300)}"
+                }
+                AlertDialog.Builder(this@TaskActivity)
+                    .setTitle("任务 #${t.id} 执行记录")
+                    .setMessage(text)
+                    .setPositiveButton("关闭", null)
+                    .show()
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = "删除"
+            setOnClickListener { db.deleteTask(t.id); render() }
+        })
+        box.addView(bar)
+        return box
+    }
+}

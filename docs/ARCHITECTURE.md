@@ -1,0 +1,97 @@
+# 架构说明
+
+## 1. 分层
+
+```
+UI (Activity)          MainActivity / TaskActivity / MemoryActivity / SkillsActivity /
+                       EvolutionActivity / SettingsActivity / AuthActivity / OnboardingActivity
+platform/              Android 专属能力：ASR、TTS、相册、通知监听、无障碍、短信、邮件、
+                       日程、闹钟、搜索、前台服务、AlarmManager、BroadcastReceiver
+core/
+  agent/               AgentRuntime（循环）、Tools（注册表）、Confirmation（闸门）、
+                       Prompts、MemoryExtractor、EvolutionEngine、SkillGenerator
+  llm/                 LlmClient（OpenAI 兼容）、ModelConfig、ProviderPresets
+  task/                TaskManager（对账 / 排序 / 完成判定）
+  storage/             Db（SQLiteOpenHelper，v6）
+  sandbox/             Sandbox（目录 + 白名单 shell）
+  profile/             ProfileBuilder（画像，LLM/规则双路径）
+  AuthStore/SettingsStore
+```
+
+`core` 不依赖 Android API（除 Context 透传的部分），因此 `SandboxTest` 等可在 JVM 直跑。
+
+## 2. Agent 循环
+
+```
+装配系统提示（人格 + 技能索引 + 工具索引(分 tier) + 任务清单(排序后) + 记忆 + 协议）
+→ 历史（近 16 条，含图片首轮）
+→ while step < limit:
+     chat()
+     解析工具调用：单行 JSON / DSML / OpenAI 风格 / 函数式
+     需要确认 → ConfirmationGate 阻塞等待用户
+     执行 → 结果回灌（附"完成就直接回答"指令）
+→ 收尾：若最后一步是工具调用且没有文字，强制一次"只给结论"的调用
+→ 记忆抽取（规则 + 模型）→ 任务完成判定 → 演化反思（可选）
+```
+
+**协议兼容**：主协议是单行 `{"tool":"x","args":{...}}`；DeepSeek 的 `<||DSML||...>`、OpenAI 的 `{"name","arguments"}`、`fn({...})` 都能解析，展示层会剥掉所有标签，避免把原始标记暴露给用户。
+
+## 3. 数据模型（SQLite，v7）
+
+| 表 | 关键字段 | 用途 |
+|---|---|---|
+| conversations | id, title | 会话 |
+| messages | conversation_id, role, content, image_path | 对话流（含工具结果） |
+| memories | kind, text, keywords, confidence, source | 长期记忆，近似去重 |
+| profile | content | 用户画像 |
+| skills | name, description, body, tools_json, enabled | 技能 |
+| prompt_versions | scope, content, version | 提示词版本 |
+| evolution_log | target, payload, status | 演化提议（proposed/applied） |
+| notifications | pkg, title, body | 通知监听缓存（短信/微信兜底） |
+| alarms | label, hour, minute, enabled | 自建闹钟 |
+| tasks | kind, title, detail, deps, status, trigger_at, repeat_rule, last_run, allow_write | 任务 |
+| task_records | task_id, request, tool_log, reply | 任务维度执行档案（可 grep） |
+| summaries | conversation_id, content, upto_id | 超长对话的滚动摘要 |
+
+## 4. 工具系统
+
+- **tier 0（核心）**：完整参数直接进系统提示 —— 时间、文件读写、shell、http、天气、搜索、短信、邮件、日程、闹钟、应用列表、记忆检索、技能读取。
+- **tier 1（扩展）**：只给名称，模型先 `tool_load` 取参数，减少上下文占用。
+- **动态工具**：技能可声明 HTTP / Shell 工具，运行时并入 `dynamicSpecs()`。
+- **确认闸门**：`fs_write`、`shell`、`sms_send`、`mail_send`、`wechat_send`、`calendar_create`、`alarm_create`、`alarm_delete`、`request_permission`。无界面即拒绝，超时 120s 拒绝；后台任务需 `allow_write` 才在该线程内预授权。
+
+## 4.1 超长历史压缩
+
+- 原文窗口 16 条，消息总数超过 16 + 8 即触发一次压缩（后台线程，不阻塞回复）。
+- 压缩输入 = 已有摘要 + 窗口外新增消息（每条截 300 字），输出 300–600 字条目化摘要，保留偏好/决定/任务状态/未决问题/关键结论，丢弃寒暄与时效信息，并覆盖已被推翻的旧结论。
+- 结果存 `summaries`，`upto_id` 标记已压缩边界；下一轮提示词 = 摘要 + 最近 16 条原文。
+- 原始消息不删，`history_grep` 仍可检索；摘要受历史保留期约束。
+
+## 5. 任务系统
+
+- `sync()`：新输入 → 与现有清单对账，输出 add/update/delete（重复、冲突合并，完成/取消直接删）。
+- 排序：主动任务组在前；组内无依赖按创建时间，有依赖取 `max(自身时间, 依赖链时间)`，带环保护。
+- 触发：`TaskScheduler` + `AlarmManager`（精确闹钟不可用时降级），`TaskAlarmReceiver` → `TaskRunner` 后台跑一轮完整 Agent，结果通知 + 广播回前台，按 `repeat_rule` 续排；开机 `BootReceiver` 重挂。
+- 完成判定：每轮针对任务做一次 JSON 判定，完成置 `done`（列表自动消失），并写「自动判定完成」记录。
+- 历史：`task_records` 落原始请求、工具链、回复，`history_grep` 做 LIKE 检索；保留期 1/3/6 个月，启动与切换时清理。
+
+## 6. 记忆
+
+1. 规则层：30 组标记（身份/居住/偏好/忌口/预算/习惯），命中即截句入库。
+2. 模型层：用户句 + 回复摘要 + 已有记忆 → 只输出稳定的本人事实/偏好，最多 3 条。
+3. 去重：归一化后完全相同或互相包含视为同条，更新文本与置信度取高。
+4. 使用：系统提示注入 top 12；`memory_search` 合并记忆与历史记录检索。
+
+## 7. Always-On
+
+`ProactiveService` 前台常驻，默认 15 分钟（5–240 可调）检查新短信 / 未读邮件 / 日程 / 闹钟；短信由 `SmsReceiver` 即时触发；20 分钟内不重复打扰，邮件 30 分钟节流。通知文案优先用模型给一句话建议，无模型则纯事实摘要。
+
+## 8. 沙箱
+
+`filesDir/sandbox` + `resolve()` 规范化校验防越界；命令白名单 15 个；`..` 拒绝；15s 超时强杀；输出截断；`strict` 模式禁执行。**注意**：同进程同 UID，不是系统级隔离，防误操作不防恶意代码。真隔离需迁 `isolatedProcess` 服务。
+
+## 9. 安全与隐私
+
+- API Key、邮箱密码只存本机 SharedPreferences。
+- 账号：随机盐 + SHA-256，本地校验，不联网。
+- 演化改动必须人工 apply；安全词（忽略安全/绕过/无需确认…）直接拦截。
