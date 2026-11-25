@@ -1,7 +1,7 @@
 # Personal Agent（Android）
 
 > 一个跑在自己手机上的个人 Agent：能对话、能听会说、能看图、能调工具、能记住你、能定时主动办事。
-> 纯 Kotlin + 原生 Android，单模块，APK 约 5 MB，无跨语言运行时。
+> 纯 Kotlin + 原生 Android，单模块，安装包约 5 MB，无跨语言运行时。
 
 [![Android CI](https://github.com/USER/REPO/actions/workflows/android.yml/badge.svg)](https://github.com/USER/REPO/actions/workflows/android.yml)
 ![minSdk](https://img.shields.io/badge/minSdk-26-blue)
