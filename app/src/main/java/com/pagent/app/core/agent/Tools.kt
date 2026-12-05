@@ -45,6 +45,12 @@ class Tools(
 
     data class Spec(val name: String, val desc: String, val args: String, val tier: Int = 1)
 
+    fun readOnly(name: String): Boolean = name in READ_ONLY
+
+    /** 由 AgentRuntime 注入：主 agent 派生子智能体时调用 */
+    @Volatile
+    var subAgentRunner: ((String) -> String)? = null
+
     fun specs(): List<Spec> = listOf(
         Spec("time_now", "获取当前时间", "无参数", 0),
         Spec("fs_list", "列出沙箱目录内容", "path: 目录，默认 .", 0),
@@ -60,6 +66,7 @@ class Tools(
         Spec("memory_search", "检索关于用户的长期记忆", "query: 关键词", 0),
         Spec("skill_read", "读取某个技能的完整说明以按步骤执行", "name: 技能名", 0),
         Spec("wechat_send", "在当前打开的微信聊天窗口发送一条消息（需无障碍服务）", "text: 内容"),
+        Spec("spawn_subagent", "把一件耗上下文的活交给子智能体独立完成，只带回结论（适合多步检索、比对、汇总）", "brief: 完整任务说明（目标、范围、验收标准）", 0),
         Spec("tool_load", "加载某个扩展工具的参数说明（渐进式加载用）", "name: 工具名", 0),
         Spec("web_search", "百度搜索，返回标题列表", "query: 关键词, limit: 条数"),
         Spec("sms_send", "发送短信", "to: 号码, text: 内容"),
@@ -186,6 +193,15 @@ class Tools(
         "alarm_delete" -> PlatformTools.alarmDelete(context, db, args.optLong("id", -1))
         "request_permission" -> PlatformTools.requestPermission(args.optString("name"))
         "installed_apps" -> PlatformTools.installedApps(context, args.optInt("limit", 120))
+        "spawn_subagent" -> {
+            val brief = args.optString("brief").ifBlank { args.optString("task") }
+            val runner = subAgentRunner
+            when {
+                brief.isBlank() -> "缺少 brief：请写清子任务的目标、范围和验收标准"
+                runner == null -> "当前上下文不支持子智能体，请自己完成"
+                else -> runner(brief)
+            }
+        }
         "tool_load" -> {
             val n = args.optString("name")
             val spec = specs().firstOrNull { it.name == n } ?: dynamicSpecs().firstOrNull { it.name == n }
@@ -297,6 +313,18 @@ class Tools(
     }
 
     fun sandboxDir(): File = sandbox.workDir
+
+    companion object {
+        /** 只读工具白名单：子智能体只允许调用这些 */
+        private val READ_ONLY = setOf(
+            "time_now", "fs_list", "fs_read", "http_get", "weather", "web_search",
+            "sms_list", "mail_list", "mail_read", "mail_unseen", "calendar_list",
+            "alarm_list", "installed_apps", "memory_search", "history_grep",
+            "skill_read", "tool_load", "wechat_recent"
+        )
+
+        fun isReadOnly(name: String): Boolean = name in READ_ONLY
+    }
 }
 
 class MailClient(private val cfg: SettingsStore.MailConfig?) {

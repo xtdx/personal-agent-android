@@ -8,17 +8,18 @@ UI (Activity)          MainActivity / TaskActivity / MemoryActivity / SkillsActi
 platform/              Android 专属能力：ASR、TTS、相册、通知监听、无障碍、短信、邮件、
                        日程、闹钟、搜索、前台服务、AlarmManager、BroadcastReceiver
 core/
-  agent/               AgentRuntime（循环）、Tools（注册表）、Confirmation（闸门）、
-                       Prompts、MemoryExtractor、EvolutionEngine、SkillGenerator
+  agent/               AgentRuntime（循环）、AgentQueue（优先队列）、SubAgent（子智能体）、
+                       Tools（注册表）、Confirmation（闸门）、Prompts、MemoryExtractor、
+                       EvolutionEngine、SkillGenerator
   llm/                 LlmClient（OpenAI 兼容）、ModelConfig、ProviderPresets
   task/                TaskManager（对账 / 排序 / 完成判定）
-  storage/             Db（SQLiteOpenHelper，v6）
+  storage/             Db（SQLiteOpenHelper，v8）
   sandbox/             Sandbox（目录 + 白名单 shell）
   profile/             ProfileBuilder（画像，LLM/规则双路径）
   AuthStore/SettingsStore
 ```
 
-`core` 不依赖 Android API（除 Context 透传的部分），因此 `SandboxTest` 等可在 JVM 直跑。
+`core` 不依赖 Android API（除 Context 透传的部分），因此 `SandboxTest`、`AgentQueueTest` 可在 JVM 直跑。
 
 ## 2. Agent 循环
 
@@ -36,7 +37,21 @@ core/
 
 **协议兼容**：主协议是单行 `{"tool":"x","args":{...}}`；DeepSeek 的 `<||DSML||...>`、OpenAI 的 `{"name","arguments"}`、`fn({...})` 都能解析，展示层会剥掉所有标签，避免把原始标记暴露给用户。
 
-## 3. 数据模型（SQLite，v7）
+## 3. 调度：优先队列与子智能体
+
+所有会"动起来"的任务都进同一个队列，而不是各自起线程：
+
+| 优先级 | 入口 | 语义 |
+|---|---|---|
+| `USER` (0) | 用户输入 | 最高，入队即对正在跑的后台/主动任务发中断信号 |
+| `PROACTIVE` (1) | 事件唤醒、主动检查、P0 到点任务 | 用户不在场时的"该说一句" |
+| `BACKGROUND` (2) | 到点任务、例行刷新 | 剩余时间里跑，可被随时让路 |
+
+- **去重**：同一 `dedupKey` 在排队期合并，不重复跑（短信连发、同一任务被多次唤起）。
+- **抢占是协作式的**：队列只置一个 `interruptRequested` 标志，由 `AgentRuntime` 在每一步循环开头调用 `checkpoint()` 检查；命中则把该任务置回 `pending` 并返回，不强杀线程，避免写操作半途中断。
+- **子智能体**：`spawn_subagent(brief)` 起一个全新上下文的帮手，只带任务说明和用户事实，不继承主对话。它只能调用只读白名单工具（查询/检索/读取），最多 6 步，并发 2，深度 1（不再嵌套）。结论以纯文本回灌主循环——主循环的上下文只增长一段结论，而不是中间所有工具输出。需要写操作时，子智能体在结论里写明建议，由主流程走确认闸门执行。
+
+## 4. 数据模型（SQLite，v8）
 
 | 表 | 关键字段 | 用途 |
 |---|---|---|
@@ -49,48 +64,53 @@ core/
 | evolution_log | target, payload, status | 演化提议（proposed/applied） |
 | notifications | pkg, title, body | 通知监听缓存（短信/微信兜底） |
 | alarms | label, hour, minute, enabled | 自建闹钟 |
-| tasks | kind, title, detail, deps, status, trigger_at, repeat_rule, last_run, allow_write | 任务 |
+| tasks | kind, title, detail, deps, status, trigger_at, repeat_rule, last_run, allow_write, priority | 任务（priority: 0 紧急 / 1 普通 / 2 可延后） |
 | task_records | task_id, request, tool_log, reply | 任务维度执行档案（可 grep） |
 | summaries | conversation_id, content, upto_id | 超长对话的滚动摘要 |
 
-## 4. 工具系统
+## 5. 工具系统
 
 - **tier 0（核心）**：完整参数直接进系统提示 —— 时间、文件读写、shell、http、天气、搜索、短信、邮件、日程、闹钟、应用列表、记忆检索、技能读取。
 - **tier 1（扩展）**：只给名称，模型先 `tool_load` 取参数，减少上下文占用。
 - **动态工具**：技能可声明 HTTP / Shell 工具，运行时并入 `dynamicSpecs()`。
 - **确认闸门**：`fs_write`、`shell`、`sms_send`、`mail_send`、`wechat_send`、`calendar_create`、`alarm_create`、`alarm_delete`、`request_permission`。无界面即拒绝，超时 120s 拒绝；后台任务需 `allow_write` 才在该线程内预授权。
 
-## 4.1 超长历史压缩
+## 6. 超长历史压缩
 
 - 原文窗口 16 条，消息总数超过 16 + 8 即触发一次压缩（后台线程，不阻塞回复）。
 - 压缩输入 = 已有摘要 + 窗口外新增消息（每条截 300 字），输出 300–600 字条目化摘要，保留偏好/决定/任务状态/未决问题/关键结论，丢弃寒暄与时效信息，并覆盖已被推翻的旧结论。
 - 结果存 `summaries`，`upto_id` 标记已压缩边界；下一轮提示词 = 摘要 + 最近 16 条原文。
 - 原始消息不删，`history_grep` 仍可检索；摘要受历史保留期约束。
 
-## 5. 任务系统
+## 7. 任务系统
 
+- 排序：P0/P1/P2 优先，其次主动任务组在前；组内无依赖按创建时间，有依赖取 `max(自身时间, 依赖链时间)`，带环保护。
+- 执行：`TaskRunner.enqueue()` 交 `AgentQueue`，P0 走 `PROACTIVE`、其余走 `BACKGROUND`，排队而非抢占线程。
 - `sync()`：新输入 → 与现有清单对账，输出 add/update/delete（重复、冲突合并，完成/取消直接删）。
-- 排序：主动任务组在前；组内无依赖按创建时间，有依赖取 `max(自身时间, 依赖链时间)`，带环保护。
 - 触发：`TaskScheduler` + `AlarmManager`（精确闹钟不可用时降级），`TaskAlarmReceiver` → `TaskRunner` 后台跑一轮完整 Agent，结果通知 + 广播回前台，按 `repeat_rule` 续排；开机 `BootReceiver` 重挂。
 - 完成判定：每轮针对任务做一次 JSON 判定，完成置 `done`（列表自动消失），并写「自动判定完成」记录。
 - 历史：`task_records` 落原始请求、工具链、回复，`history_grep` 做 LIKE 检索；保留期 1/3/6 个月，启动与切换时清理。
 
-## 6. 记忆
+## 8. 记忆
 
 1. 规则层：30 组标记（身份/居住/偏好/忌口/预算/习惯），命中即截句入库。
 2. 模型层：用户句 + 回复摘要 + 已有记忆 → 只输出稳定的本人事实/偏好，最多 3 条。
 3. 去重：归一化后完全相同或互相包含视为同条，更新文本与置信度取高。
 4. 使用：系统提示注入 top 12；`memory_search` 合并记忆与历史记录检索。
 
-## 7. Always-On
+## 9. Always-On
 
-`ProactiveService` 前台常驻，默认 15 分钟（5–240 可调）检查新短信 / 未读邮件 / 日程 / 闹钟；短信由 `SmsReceiver` 即时触发；20 分钟内不重复打扰，邮件 30 分钟节流。通知文案优先用模型给一句话建议，无模型则纯事实摘要。
+设计是"平时睡着、有事才醒"，不是持续轮询：
 
-## 8. 沙箱
+- **事件唤醒**：`SmsReceiver`（新短信）、`NotificationRelayService`（通知到达，同包名 60s 内只醒一次）、`TaskAlarmReceiver`（到点任务）都直接投递到 `AgentQueue`，不另起临时线程。
+- **定时兜底**：`ProactiveService` 前台常驻，默认 15 分钟（5–240 可调）补一次检查，防事件漏掉。
+- **不打扰**：20 分钟内不重复推送；邮件 30 分钟节流；通知文案优先用模型给一句话建议，无模型则纯事实摘要。通知文案优先用模型给一句话建议，无模型则纯事实摘要。
+
+## 10. 沙箱
 
 `filesDir/sandbox` + `resolve()` 规范化校验防越界；命令白名单 15 个；`..` 拒绝；15s 超时强杀；输出截断；`strict` 模式禁执行。**注意**：同进程同 UID，不是系统级隔离，防误操作不防恶意代码。真隔离需迁 `isolatedProcess` 服务。
 
-## 9. 安全与隐私
+## 11. 安全与隐私
 
 - API Key、邮箱密码只存本机 SharedPreferences。
 - 账号：随机盐 + SHA-256，本地校验，不联网。

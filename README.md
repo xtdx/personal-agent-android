@@ -28,8 +28,10 @@
 | 渐进加载 | 工具分 tier：常用给全参数，扩展只给名称（先 `tool_load`）；技能用 `skill_read` 按需读全文 |
 | 记忆 | 规则 + 模型双层抽取，近似去重；画像与记忆点可看可改 |
 | 历史 | 任务维度档案（任务 id / 时间 / 原始请求 / 工具链 / 回复），`history_grep` 检索；保留期 1/3/6 个月 |
-| 任务 | 普通 + 主动两套列表，输入自动对账，优先级排序，到点触发执行，自动判定完成并移出 |
-| 主动 | Always-On 前台常驻，默认 15 分钟检查新短信 / 邮件 / 日程 / 闹钟，短信即时触发，开机恢复 |
+| 任务 | 普通 + 主动两套列表，输入自动对账，到点触发执行，自动判定完成并移出；三级优先级 P0 紧急 / P1 普通 / P2 可延后 |
+| 调度 | 统一优先队列：用户直发 > 主动提醒 > 后台例行；同 key 排队期合并；用户发言让后台任务在下一步检查点主动让路 |
+| 子智能体 | `spawn_subagent` 把重活派给独立上下文的帮手，只读工具、最多 6 步、并发 2、深度 1，只带回结论 |
+| 主动 | Always-On 前台常驻：平时睡着，短信 / 通知到达即事件唤醒，15 分钟定时兜底；开机恢复 |
 | 安全 | 写文件 / 发消息 / 申请权限前必须确认；沙箱越界拦截；演化改动人工审核 |
 
 ## 界面原则：Intelligent UI
@@ -64,17 +66,19 @@ com.pagent.app
 ├── MainActivity / AuthActivity / OnboardingActivity / SettingsActivity
 ├── MemoryActivity / SkillsActivity / EvolutionActivity / TaskActivity
 ├── core/
-│   ├── agent/     AgentRuntime、Tools、Prompts、Confirmation、ConversationMemory、
-│   │              MemoryExtractor、EvolutionEngine、SkillGenerator
+│   ├── agent/     AgentRuntime、AgentQueue、SubAgent、Tools、Prompts、Confirmation、
+│   │              ConversationMemory、MemoryExtractor、EvolutionEngine、SkillGenerator
 │   ├── llm/       LlmClient（OpenAI 兼容）、ModelConfig、ProviderPresets
 │   ├── task/      TaskManager（对账 / 排序 / 完成判定）
-│   ├── storage/   Db（SQLite v7）
+│   ├── storage/   Db（SQLite v8）
 │   ├── sandbox/   Sandbox
 │   ├── profile/   ProfileBuilder
 │   └── AuthStore / SettingsStore
 └── platform/      ASR、TTS、图片、通知监听、微信无障碍、短信/邮件/日程/闹钟/搜索、
                    ProactiveService/Engine、TaskScheduler/TaskRunner/AlarmReceiver
 ```
+
+调度层：所有执行入口（用户输入、主动检查、到点任务）统一进 `AgentQueue`，按 用户 > 主动 > 后台 出队，用户发言会打断正在跑的后台任务。主循环只做"拆任务 + 判断"，需要多步检索/比对/汇总时交给子智能体。
 
 Agent 循环：装配系统提示（人格 + 技能索引 + 工具索引 + 排序任务清单 + 记忆）→ 历史（摘要 + 16 条原文）→ 循环调用与工具执行（含确认闸门、多协议解析）→ 强制收尾结论 → 记忆抽取、任务完成判定、历史压缩、演化反思（均在后台）。
 
@@ -113,7 +117,10 @@ Agent 循环：装配系统提示（人格 + 技能索引 + 工具索引 + 排�
 ## Roadmap
 
 - [ ] 沙箱迁到 `isolatedProcess`（真 UID 隔离）
+- [x] 三级优先队列与用户抢占
+- [x] 子智能体（独立上下文、只读工具）
 - [ ] 任务依赖的多步编排与失败重试
+- [ ] 持久化 workflow（进程被杀后可恢复未完成的多步任务）
 - [ ] 记忆向量检索（当前为关键词 + 规则）
 - [ ] 对话流式输出
 

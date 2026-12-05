@@ -42,6 +42,16 @@ class TaskActivity : AppCompatActivity() {
         val ordered = manager.ordered()
         container.addView(header("任务总览（共 ${ordered.size} 条，按执行优先级排序）"))
 
+        val qState = com.pagent.app.core.agent.AgentQueue.snapshot()
+        container.addView(section("执行队列（用户消息 > 主动 > 后台）", Color.parseColor("#0B6E4F")))
+        if (qState.isEmpty()) container.addView(hint("当前无排队任务"))
+        qState.forEach { container.addView(TextView(this).apply { text = it; textSize = 13f; setTextColor(Color.DKGRAY) }) }
+        val subs = com.pagent.app.core.agent.SubAgent.statusSnapshot()
+        if (subs.isNotEmpty()) {
+            container.addView(section("子智能体（${subs.size} 个在跑）", Color.parseColor("#0B6E4F")))
+            subs.forEach { container.addView(TextView(this).apply { text = it; textSize = 13f; setTextColor(Color.DKGRAY) }) }
+        }
+
         val proactive = ordered.filter { it.kind == "proactive" }
         val normal = ordered.filter { it.kind != "proactive" }
 
@@ -87,8 +97,9 @@ class TaskActivity : AppCompatActivity() {
             setPadding(0, 12, 0, 12)
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        val pTag = when (t.priority) { 0 -> "P0 紧急" ; 2 -> "P2 可延后"; else -> "P1 普通" }
         val title = TextView(this).apply {
-            text = "$order. ${t.title}  〔${t.status}〕"
+            text = "$order. ${t.title}  〔$pTag · ${t.status}〕"
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
         }
@@ -117,6 +128,16 @@ class TaskActivity : AppCompatActivity() {
         bar.addView(Button(this).apply {
             text = "完成"
             setOnClickListener { db.updateTask(t.id, status = "done"); render() }
+        })
+        bar.addView(Button(this).apply {
+            text = "调优先级"
+            setOnClickListener {
+                val opts = arrayOf("P0 紧急（用户消息之后最先跑）", "P1 普通", "P2 可延后（后台剩余时间跑）")
+                AlertDialog.Builder(this@TaskActivity)
+                    .setTitle("任务 #${t.id} 优先级")
+                    .setItems(opts) { _, which -> db.updateTask(t.id, priority = which); render() }
+                    .show()
+            }
         })
         bar.addView(Button(this).apply {
             text = if (t.kind == "proactive") "降为普通" else "升为主动"

@@ -322,6 +322,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun startTurn(cfg: com.pagent.app.core.llm.ModelConfig, req: Req) {
         turnRunning = true
+        // 用户优先：若后台任务正在跑，让它下一步让路
+        com.pagent.app.core.agent.AgentQueue.userTurnStarted()
         val taskIdRef = java.util.concurrent.CompletableFuture<Long?>()
         taskIo.execute {
             val sync = runCatching { TaskManager(db, client).sync(cfg, req.shown) }

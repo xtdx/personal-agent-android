@@ -54,6 +54,8 @@ class AgentRuntime(
         }
         sb.append("\n\n历史记录：每轮任务都以「任务 id + 时间 + 原始请求 + 工具调用 + 回复」存档，保留期由用户设置。" +
             " 需要回忆以前做过什么、查过什么、结果如何时，用 history_grep 检索历史记录。")
+        sb.append("\n\n复杂度分级：一步步就能查到的，自己做；需要多次检索、比对、汇总，或者会把中间过程撑满上下文的，" +
+            "用 spawn_subagent 派给子智能体，brief 里写清目标、范围、验收标准，拿回结论再回答用户。子智能体只能读不能写。")
         sb.append("\n\n").append(Prompts.TOOL_PROTOCOL_HINT)
         return sb.toString()
     }
@@ -65,9 +67,10 @@ class AgentRuntime(
         imageDataUrl: String?,
         listener: AgentListener,
         maxStepsOverride: Int? = null,
-        taskIdSupplier: (() -> Long?)? = null
+        taskIdSupplier: (() -> Long?)? = null,
+        checkpoint: () -> Boolean = { false }
     ): Boolean = try {
-        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier)
+        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier, checkpoint)
     } catch (e: Throwable) {
         listener.onError("执行异常：" + (e.message ?: e.javaClass.simpleName))
         false
@@ -80,9 +83,14 @@ class AgentRuntime(
         imageDataUrl: String?,
         listener: AgentListener,
         maxStepsOverride: Int?,
-        taskIdSupplier: (() -> Long?)?
+        taskIdSupplier: (() -> Long?)?,
+        checkpoint: () -> Boolean
     ): Boolean {
         val limit = maxStepsOverride ?: maxSteps
+        // 主 agent 才能派生（子 agent 内 SubAgent.canSpawn 会拒绝嵌套）
+        tools.subAgentRunner = { brief ->
+            SubAgent.run(cfg, brief, db, client, tools, checkpoint)
+        }
         val toolLog = StringBuilder()
         db.addMessage(convId, "user", userText)
         val msgs = mutableListOf<ChatMessage>()
@@ -102,6 +110,13 @@ class AgentRuntime(
         var emptyRetries = 0
         var lastToolText = ""
         while (step < limit) {
+            if (checkpoint()) {
+                listener.onError("已让出：用户有新指令，本轮先停下")
+                if (taskIdSupplier?.invoke()?.let { it > 0 } == true) {
+                    runCatching { db.updateTask(taskIdSupplier.invoke()!!, status = "pending") }
+                }
+                return false
+            }
             val res = client.chat(cfg, msgs, imageDataUrl != null && step == 0)
             if (res is LlmResult.Failure) {
                 listener.onError(res.message)

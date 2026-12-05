@@ -35,7 +35,8 @@ class TaskManager(private val db: Db, private val client: LlmClient) {
             return v
         }
         return all.sortedWith(
-            compareBy<Db.TaskRow> { if (it.kind == "proactive") 0 else 1 }
+            compareBy<Db.TaskRow> { it.priority }
+                .thenBy { if (it.kind == "proactive") 0 else 1 }
                 .thenBy { eff(it, emptySet()) }
                 .thenBy { it.id }
         )
@@ -73,7 +74,7 @@ class TaskManager(private val db: Db, private val client: LlmClient) {
 
     /** 给模型看的一行式清单 */
     fun render(limit: Int = 12): String = ordered().take(limit).joinToString("\n") { t ->
-        "#${t.id} [${if (t.kind == "proactive") "主动" else "普通"}] ${t.title}" +
+        "#${t.id} [${when (t.priority) { 0 -> "P0"; 2 -> "P2"; else -> "P1" }}·${if (t.kind == "proactive") "主动" else "普通"}] ${t.title}" +
             (if (t.deps.isBlank()) "" else "（依赖：${t.deps}）") + " 〔${t.status}〕"
     }
 
@@ -95,7 +96,7 @@ ${existing.ifBlank { "（空）" }}
 用户刚说：$userText
 
 请判断这件事应如何落到清单里，只输出一个 JSON，不要解释：
-{"ops":[{"op":"add","kind":"normal|proactive","title":"简短标题","detail":"具体要求","deps":["依赖的任务标题"],"trigger":"daily 08:00 或 2026-11-25 08:00"},
+{"ops":[{"op":"add","kind":"normal|proactive","title":"简短标题","detail":"具体要求","deps":["依赖的任务标题"],"trigger":"daily 08:00 或 2026-11-25 08:00","priority":0},
         {"op":"update","id":3,"title":"新标题","detail":"新要求","kind":"...","deps":[...],"status":"pending|doing|done","trigger":"daily 08:00"},
         {"op":"delete","id":5,"reason":"为什么删/合并"}]}
 规则：
@@ -103,6 +104,7 @@ ${existing.ifBlank { "（空）" }}
 - 用户表示“已经好了 / 不用了 / 取消了” → 对该任务 delete；
 - 用户明确要求“提醒我/每天/到点/主动告诉我” → kind=proactive；
 - deps 写已有任务的标题，没有则空数组；
+- priority：0=紧急（用户说“赶紧/马上/今天必须”），1=普通（默认），2=可延后（“有空再说/不急”）；
 - 只有用户明确指定时间（“明天 9 点”“每天 8 点”）才填 trigger：重复用 "daily HH:mm"，一次用 "yyyy-MM-dd HH:mm"，没说时间就不填；
 - 没有问题就输出 {"ops":[]}。
 """.trimIndent()
@@ -130,7 +132,8 @@ ${existing.ifBlank { "（空）" }}
                     }.orEmpty()
                     val trg = parseTrigger(o.optString("trigger"))
                     val newId = db.addTask(kind, title, o.optString("detail"), deps,
-                        triggerAt = trg?.first ?: 0L, repeatRule = trg?.second.orEmpty())
+                        triggerAt = trg?.first ?: 0L, repeatRule = trg?.second.orEmpty(),
+                        priority = o.optInt("priority", 1))
                     if (primaryId == null) primaryId = newId
                     notes.add("新增${if (kind == "proactive") "主动" else ""}任务：$title" +
                         (trg?.let { "（${if (it.second == "daily") "每天 " else ""}${fmt(it.first)} 触发）" } ?: ""))
@@ -149,7 +152,8 @@ ${existing.ifBlank { "（空）" }}
                         },
                         status = o.optString("status").takeIf { it.isNotBlank() },
                         triggerAt = parseTrigger(o.optString("trigger"))?.first,
-                        repeatRule = parseTrigger(o.optString("trigger"))?.second
+                        repeatRule = parseTrigger(o.optString("trigger"))?.second,
+                        priority = if (o.has("priority")) o.optInt("priority", 1) else null
                     )
                     notes.add("更新任务 #$id")
                 }

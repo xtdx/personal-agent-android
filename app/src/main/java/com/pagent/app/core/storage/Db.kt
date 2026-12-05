@@ -11,7 +11,7 @@ data class SkillItem(val id: Long, val name: String, val description: String, va
 data class AlarmItem(val id: Long, val label: String, val hour: Int, val minute: Int, val enabled: Boolean)
 data class EvoItem(val id: Long, val target: String, val payload: String, val status: String, val createdAt: Long)
 
-class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 7) {
+class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, created_at INTEGER)")
@@ -39,6 +39,9 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 7) {
         }
         if (oldVersion < 4) {
             db.execSQL("CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER)")
+        }
+        if (oldVersion < 8) {
+            runCatching { db.execSQL("ALTER TABLE tasks ADD COLUMN priority INTEGER DEFAULT 1") }
         }
         if (oldVersion < 7) {
             db.execSQL("CREATE TABLE IF NOT EXISTS summaries(conversation_id INTEGER PRIMARY KEY, content TEXT, upto_id INTEGER, updated_at INTEGER)")
@@ -265,19 +268,20 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 7) {
     data class TaskRow(
         val id: Long, val kind: String, val title: String, val detail: String,
         val deps: String, val status: String, val createdAt: Long, val updatedAt: Long,
-        val triggerAt: Long = 0L, val repeatRule: String = "", val lastRun: Long = 0L, val allowWrite: Boolean = false
+        val triggerAt: Long = 0L, val repeatRule: String = "", val lastRun: Long = 0L,
+        val allowWrite: Boolean = false, val priority: Int = 1
     )
 
     fun tasks(): List<TaskRow> {
         val out = mutableListOf<TaskRow>()
         readableDatabase.rawQuery(
-            "SELECT id,kind,title,detail,deps,status,created_at,updated_at,trigger_at,repeat_rule,last_run,allow_write FROM tasks WHERE status!='done' ORDER BY id",
+            "SELECT id,kind,title,detail,deps,status,created_at,updated_at,trigger_at,repeat_rule,last_run,allow_write,priority FROM tasks WHERE status!='done' ORDER BY id",
             null
         ).use { c ->
             while (c.moveToNext()) out.add(
                 TaskRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3).orEmpty(),
                     c.getString(4).orEmpty(), c.getString(5), c.getLong(6), c.getLong(7),
-                    c.getLong(8), c.getString(9).orEmpty(), c.getLong(10), c.getInt(11) == 1)
+                    c.getLong(8), c.getString(9).orEmpty(), c.getLong(10), c.getInt(11) == 1, c.getInt(12))
             )
         }
         return out
@@ -285,12 +289,13 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 7) {
 
     fun addTask(
         kind: String, title: String, detail: String, deps: String,
-        createdAt: Long = System.currentTimeMillis(), triggerAt: Long = 0L, repeatRule: String = ""
+        createdAt: Long = System.currentTimeMillis(), triggerAt: Long = 0L, repeatRule: String = "",
+        priority: Int = 1
     ): Long {
         val cv = ContentValues().apply {
             put("kind", kind); put("title", title); put("detail", detail); put("deps", deps)
             put("status", "pending"); put("created_at", createdAt); put("updated_at", createdAt)
-            put("trigger_at", triggerAt); put("repeat_rule", repeatRule)
+            put("trigger_at", triggerAt); put("repeat_rule", repeatRule); put("priority", priority.coerceIn(0, 2))
         }
         return writableDatabase.insert("tasks", null, cv)
     }
@@ -303,13 +308,15 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 7) {
     fun updateTask(
         id: Long, title: String? = null, detail: String? = null, kind: String? = null,
         deps: String? = null, status: String? = null, triggerAt: Long? = null,
-        repeatRule: String? = null, lastRun: Long? = null, allowWrite: Boolean? = null
+        repeatRule: String? = null, lastRun: Long? = null, allowWrite: Boolean? = null,
+        priority: Int? = null
     ) {
         val cv = ContentValues().apply {
             title?.let { put("title", it) }; detail?.let { put("detail", it) }
             kind?.let { put("kind", it) }; deps?.let { put("deps", it) }; status?.let { put("status", it) }
             triggerAt?.let { put("trigger_at", it) }; repeatRule?.let { put("repeat_rule", it) }
             lastRun?.let { put("last_run", it) }; allowWrite?.let { put("allow_write", if (it) 1 else 0) }
+            priority?.let { put("priority", it.coerceIn(0, 2)) }
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.update("tasks", cv, "id=?", arrayOf(id.toString()))

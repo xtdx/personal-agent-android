@@ -2,6 +2,7 @@ package com.pagent.app.platform
 
 import android.content.Context
 import com.pagent.app.core.SettingsStore
+import com.pagent.app.core.agent.AgentQueue
 import com.pagent.app.core.agent.AgentRuntime
 import com.pagent.app.core.agent.ConfirmationGate
 import com.pagent.app.core.agent.EvolutionEngine
@@ -14,7 +15,16 @@ import com.pagent.app.core.storage.Db
 object TaskRunner {
     const val ACTION_TASK_RESULT = "com.pagent.app.TASK_RESULT"
 
-    fun run(context: Context, taskId: Long) {
+    /** 入队执行；优先级 0 的走 PROACTIVE（可被用户消息抢占） */
+    fun enqueue(context: Context, taskId: Long) {
+        val app = context.applicationContext
+        val db = Db(app)
+        val task = db.taskById(taskId) ?: return
+        val pri = if (task.priority == 0) AgentQueue.Pri.PROACTIVE else AgentQueue.Pri.BACKGROUND
+        AgentQueue.submit(pri, "任务：${task.title}", "task-$taskId") { checkpoint -> run(app, taskId, checkpoint) }
+    }
+
+    fun run(context: Context, taskId: Long, checkpoint: () -> Boolean = { false }) {
         val db = Db(context)
         val task = db.taskById(taskId) ?: return
         val settings = SettingsStore(context)
@@ -46,9 +56,9 @@ object TaskRunner {
         }
 
         val ok = if (task.allowWrite) {
-            ConfirmationGate.withAutoApprove { runtime.run(cfg, convId, prompt, null, listener, maxStepsOverride = 10, taskIdSupplier = { task.id }) }
+            ConfirmationGate.withAutoApprove { runtime.run(cfg, convId, prompt, null, listener, maxStepsOverride = 10, taskIdSupplier = { task.id }, checkpoint = checkpoint) }
         } else {
-            runtime.run(cfg, convId, prompt, null, listener, maxStepsOverride = 10, taskIdSupplier = { task.id })
+            runtime.run(cfg, convId, prompt, null, listener, maxStepsOverride = 10, taskIdSupplier = { task.id }, checkpoint = checkpoint)
         }
 
         db.updateTask(task.id, lastRun = System.currentTimeMillis(), status = if (task.repeatRule.isNotBlank()) "pending" else "done")
