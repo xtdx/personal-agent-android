@@ -46,6 +46,19 @@ class TaskActivity : AppCompatActivity() {
         container.addView(section("执行队列（用户消息 > 主动 > 后台）", Color.parseColor("#0B6E4F")))
         if (qState.isEmpty()) container.addView(hint("当前无排队任务"))
         qState.forEach { container.addView(TextView(this).apply { text = it; textSize = 13f; setTextColor(Color.DKGRAY) }) }
+        val resumable = com.pagent.app.core.agent.Workflow.resumable(
+            db.runsByStatus(com.pagent.app.core.agent.Workflow.RUNNING),
+            System.currentTimeMillis()
+        )
+        if (resumable.isNotEmpty()) {
+            container.addView(section("未完成的执行（进程被杀后自动续跑，${resumable.size} 条）", Color.parseColor("#8A4B00")))
+            resumable.forEach { r ->
+                container.addView(TextView(this).apply {
+                    text = "#${r.id} 已完成 ${r.step}/${r.budget} 步 · 尝试 ${r.attempt} 次 · ${r.userText.take(40)}"
+                    textSize = 13f; setTextColor(Color.DKGRAY)
+                })
+            }
+        }
         val subs = com.pagent.app.core.agent.SubAgent.statusSnapshot()
         if (subs.isNotEmpty()) {
             container.addView(section("子智能体（${subs.size} 个在跑）", Color.parseColor("#0B6E4F")))

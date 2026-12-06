@@ -13,7 +13,7 @@ core/
                        EvolutionEngine、SkillGenerator
   llm/                 LlmClient（OpenAI 兼容）、ModelConfig、ProviderPresets
   task/                TaskManager（对账 / 排序 / 完成判定）
-  storage/             Db（SQLiteOpenHelper，v8）
+  storage/             Db（SQLiteOpenHelper，v9）
   sandbox/             Sandbox（目录 + 白名单 shell）
   profile/             ProfileBuilder（画像，LLM/规则双路径）
   AuthStore/SettingsStore
@@ -51,7 +51,23 @@ core/
 - **抢占是协作式的**：队列只置一个 `interruptRequested` 标志，由 `AgentRuntime` 在每一步循环开头调用 `checkpoint()` 检查；命中则把该任务置回 `pending` 并返回，不强杀线程，避免写操作半途中断。
 - **子智能体**：`spawn_subagent(brief)` 起一个全新上下文的帮手，只带任务说明和用户事实，不继承主对话。它只能调用只读白名单工具（查询/检索/读取），最多 6 步，并发 2，深度 1（不再嵌套）。结论以纯文本回灌主循环——主循环的上下文只增长一段结论，而不是中间所有工具输出。需要写操作时，子智能体在结论里写明建议，由主流程走确认闸门执行。
 
-## 4. 数据模型（SQLite，v8）
+## 3.1 持久化 workflow（durable run）
+
+一轮 Agent 循环落成一条 `runs` 记录，每一步的工具往返写进 `run_steps`：
+
+```
+runs(id, conv_id, task_id, kind, user_text, image_url, status, step, budget, attempt, error, created_at, updated_at)
+run_steps(id, run_id, idx, role, content, created_at)
+```
+
+- **断点续跑**：进程被系统杀掉时 run 停在 `running`。`AgentApplication` 启动时扫一遍，把 `updated_at` 早于本次启动时刻的视为中断，重新入队从 `run_steps` 重建上下文继续。
+- **不重放副作用**：已完成步骤的工具结果已经在库里，恢复后直接复用这些结果，只跑后续步骤；若崩溃恰好发生在"已发出工具调用、结果未落库"的间隙，会补一条提示让模型先用只读方式核对实际状态。
+- **有界重试**：`attempt` 最多 2 次，`step >= budget` 或超次数的直接标 `failed`，避免每次开机反复重跑必然失败的活。
+- **保留期**：非 running 的 run 保留 7 天，`cleanupRuns()` 清理孤儿步骤。
+
+判定规则在 `core/agent/Workflow.kt`（纯函数，JVM 可测），执行编排在 `platform/AgentApplication.kt`。
+
+## 4. 数据模型（SQLite，v9）
 
 | 表 | 关键字段 | 用途 |
 |---|---|---|
@@ -67,6 +83,8 @@ core/
 | tasks | kind, title, detail, deps, status, trigger_at, repeat_rule, last_run, allow_write, priority | 任务（priority: 0 紧急 / 1 普通 / 2 可延后） |
 | task_records | task_id, request, tool_log, reply | 任务维度执行档案（可 grep） |
 | summaries | conversation_id, content, upto_id | 超长对话的滚动摘要 |
+| runs | status, step, budget, attempt, updated_at | 一轮执行的持久化记录（durable run） |
+| run_steps | run_id, idx, role, content | 该轮每一步的上下文快照，用于断点续跑 |
 
 ## 5. 工具系统
 

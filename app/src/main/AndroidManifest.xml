@@ -27,6 +27,7 @@
     </queries>
 
     <application
+        android:name=".platform.AgentApplication"
         android:allowBackup="false"
         android:label="@string/app_name"
         android:supportsRtl="true"

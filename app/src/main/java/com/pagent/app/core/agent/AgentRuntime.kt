@@ -68,9 +68,10 @@ class AgentRuntime(
         listener: AgentListener,
         maxStepsOverride: Int? = null,
         taskIdSupplier: (() -> Long?)? = null,
-        checkpoint: () -> Boolean = { false }
+        checkpoint: () -> Boolean = { false },
+        resumeRunId: Long = 0
     ): Boolean = try {
-        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier, checkpoint)
+        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier, checkpoint, resumeRunId)
     } catch (e: Throwable) {
         listener.onError("执行异常：" + (e.message ?: e.javaClass.simpleName))
         false
@@ -84,7 +85,8 @@ class AgentRuntime(
         listener: AgentListener,
         maxStepsOverride: Int?,
         taskIdSupplier: (() -> Long?)?,
-        checkpoint: () -> Boolean
+        checkpoint: () -> Boolean,
+        resumeRunId: Long
     ): Boolean {
         val limit = maxStepsOverride ?: maxSteps
         // 主 agent 才能派生（子 agent 内 SubAgent.canSpawn 会拒绝嵌套）
@@ -92,25 +94,47 @@ class AgentRuntime(
             SubAgent.run(cfg, brief, db, client, tools, checkpoint)
         }
         val toolLog = StringBuilder()
-        db.addMessage(convId, "user", userText)
+        val resume = if (resumeRunId > 0) db.runById(resumeRunId) else null
         val msgs = mutableListOf<ChatMessage>()
         msgs.add(ChatMessage("system", buildSystemPrompt()))
-        msgs.addAll(ConversationMemory.buildMessages(db, convId))
-        if (imageDataUrl != null) {
-            // 图片只在当轮首条用户消息上带，历史里的图片不再重复上传
-            for (i in msgs.indices.reversed()) {
-                if (msgs[i].role == "user") { msgs[i] = ChatMessage("user", msgs[i].text, imageDataUrl); break }
+
+        // runId：本轮执行记录 id，用于崩溃后恢复
+        var runId = resume?.id ?: 0L
+        var step = 0
+
+        if (resume != null) {
+            // 从库里重建本轮上下文：已完成步骤的工具结果原样复用，写操作不会被重放
+            val saved = Workflow.rebuild(db.steps(resumeRunId))
+            db.bumpAttempt(resumeRunId)
+            saved.forEach { msgs.add(ChatMessage(it.role, it.content)) }
+            if (saved.lastOrNull()?.role == "assistant") {
+                val probe = "上一步工具调用的结果没有落库，可能有副作用（上一步输出：${saved.last().content.take(60)}）。" +
+                    "继续之前先用只读方式核对当前实际状态，已有结果就不要再重复执行写操作。"
+                msgs.add(ChatMessage("user", probe))
+                db.appendStep(resumeRunId, saved.lastOrNull()?.idx?.plus(1) ?: 1, "user", probe)
             }
+            step = Workflow.nextStep(db.steps(resumeRunId))
+            listener.onToolEvent(Workflow.resumeLabel(resume))
+        } else {
+            db.addMessage(convId, "user", userText)
+            msgs.addAll(ConversationMemory.buildMessages(db, convId))
+            if (imageDataUrl != null) {
+                // 图片只在当轮首条用户消息上带，历史里的图片不再重复上传
+                for (i in msgs.indices.reversed()) {
+                    if (msgs[i].role == "user") { msgs[i] = ChatMessage("user", msgs[i].text, imageDataUrl); break }
+                }
+            }
+            runId = db.startRun(convId, taskIdSupplier?.invoke() ?: 0L, "chat", userText, imageDataUrl, limit)
         }
 
         taskIdSupplier?.invoke()?.takeIf { it > 0 }?.let { tid ->
             runCatching { db.updateTask(tid, status = "doing") }
         }
-        var step = 0
         var emptyRetries = 0
         var lastToolText = ""
         while (step < limit) {
             if (checkpoint()) {
+                db.finishRun(runId, Workflow.INTERRUPTED, "用户抢占")
                 listener.onError("已让出：用户有新指令，本轮先停下")
                 if (taskIdSupplier?.invoke()?.let { it > 0 } == true) {
                     runCatching { db.updateTask(taskIdSupplier.invoke()!!, status = "pending") }
@@ -119,6 +143,7 @@ class AgentRuntime(
             }
             val res = client.chat(cfg, msgs, imageDataUrl != null && step == 0)
             if (res is LlmResult.Failure) {
+                db.finishRun(runId, Workflow.FAILED, res.message.take(200))
                 listener.onError(res.message)
                 return false
             }
@@ -135,6 +160,7 @@ class AgentRuntime(
                         step++
                         continue
                     }
+                    db.finishRun(runId, Workflow.FAILED, "连续空回复")
                     listener.onError("模型连续返回空内容，本轮没有结果，请重试或换模型")
                     return false
                 }
@@ -150,6 +176,7 @@ class AgentRuntime(
                         }
                     }
                 }
+                db.finishRun(runId, Workflow.DONE)
                 listener.onAssistant(shown)
                 ConversationMemory.maybeCompressAsync(db, convId, cfg, client)
                 maybeEvolve(cfg, convId)
@@ -170,8 +197,8 @@ class AgentRuntime(
             val line = "$name → ${result.take(120).replace("\n", " ")}"
             db.addMessage(convId, "tool", "[$name] $result")
             listener.onToolEvent(line)
-            msgs.add(ChatMessage("assistant", text))
-            msgs.add(ChatMessage("user", "工具结果（$name）：\n${result.take(3000)}\n\n如果目标已经完成，不要再调用工具，直接用自然语言给出最终答复；只有确实还需要下一件工具时，才输出单行 JSON：{\"tool\":\"名称\",\"args\":{...}}。禁止使用 DSML、XML、<tool_call> 等其它调用格式。"))
+            db.appendStep(runId, step, "assistant", text)
+            db.appendStep(runId, step, "user", "工具结果（$name）：\n${result.take(3000)}\n\n如果目标已经完成，不要再调用工具，直接用自然语言给出最终答复；只有确实还需要下一件工具时，才输出单行 JSON：{\"tool\":\"名称\",\"args\":{...}}。禁止使用 DSML、XML、<tool_call> 等其它调用格式。")
             step++
         }
         // 收尾：模型在最后一次工具调用后没有继续开口，强制要一个纯文本结论
@@ -200,13 +227,16 @@ class AgentRuntime(
                             }
                         }
                     }
+                    db.finishRun(runId, Workflow.DONE)
                     listener.onAssistant(finalText)
                     return true
                 }
             }
+            db.finishRun(runId, Workflow.FAILED, "达到步数上限")
             listener.onError("已达到单轮工具调用上限（$limit 步）")
             return false
         }
+        db.finishRun(runId, Workflow.FAILED, "达到步数上限")
         listener.onError("已达到单轮工具调用上限（$limit 步）")
         return false
     }

@@ -29,6 +29,7 @@
 | 任务 | 普通 + 主动两套列表，输入自动对账，到点触发执行，自动判定完成并移出；三级优先级 P0 紧急 / P1 普通 / P2 可延后 |
 | 调度 | 统一优先队列：用户直发 > 主动提醒 > 后台例行；同 key 排队期合并；用户发言让后台任务在下一步检查点主动让路 |
 | 子智能体 | `spawn_subagent` 把重活派给独立上下文的帮手，只读工具、最多 6 步、并发 2、深度 1，只带回结论 |
+| 可靠性 | 持久化 workflow：每步落库，进程被杀后重启自动从断点续跑，已完成步骤不重放，最多恢复 2 次 |
 | 主动 | Always-On 前台常驻：平时睡着，短信 / 通知到达即事件唤醒，15 分钟定时兜底；开机恢复 |
 | 安全 | 写文件 / 发消息 / 申请权限前必须确认；沙箱越界拦截；演化改动人工审核 |
 
@@ -64,16 +65,17 @@ com.pagent.app
 ├── MainActivity / AuthActivity / OnboardingActivity / SettingsActivity
 ├── MemoryActivity / SkillsActivity / EvolutionActivity / TaskActivity
 ├── core/
-│   ├── agent/     AgentRuntime、AgentQueue、SubAgent、Tools、Prompts、Confirmation、
+│   ├── agent/     AgentRuntime、AgentQueue、SubAgent、Workflow、Tools、Prompts、Confirmation、
 │   │              ConversationMemory、MemoryExtractor、EvolutionEngine、SkillGenerator
 │   ├── llm/       LlmClient（OpenAI 兼容）、ModelConfig、ProviderPresets
 │   ├── task/      TaskManager（对账 / 排序 / 完成判定）
-│   ├── storage/   Db（SQLite v8）
+│   ├── storage/   Db（SQLite v9）
 │   ├── sandbox/   Sandbox
 │   ├── profile/   ProfileBuilder
 │   └── AuthStore / SettingsStore
-└── platform/      ASR、TTS、图片、通知监听、微信无障碍、短信/邮件/日程/闹钟/搜索、
-                   ProactiveService/Engine、TaskScheduler/TaskRunner/AlarmReceiver
+└── platform/      AgentApplication（启动恢复未完成执行）、ASR、TTS、图片、通知监听、
+                   微信无障碍、短信/邮件/日程/闹钟/搜索、ProactiveService/Engine、
+                   TaskScheduler/TaskRunner/AlarmReceiver
 ```
 
 调度层：所有执行入口（用户输入、主动检查、到点任务）统一进 `AgentQueue`，按 用户 > 主动 > 后台 出队，用户发言会打断正在跑的后台任务。主循环只做"拆任务 + 判断"，需要多步检索/比对/汇总时交给子智能体。
@@ -118,7 +120,7 @@ Agent 循环：装配系统提示（人格 + 技能索引 + 工具索引 + 排�
 - [x] 三级优先队列与用户抢占
 - [x] 子智能体（独立上下文、只读工具）
 - [ ] 任务依赖的多步编排与失败重试
-- [ ] 持久化 workflow（进程被杀后可恢复未完成的多步任务）
+- [x] 持久化 workflow（进程被杀后从断点续跑，不重放已完成步骤）
 - [ ] 记忆向量检索（当前为关键词 + 规则）
 - [ ] 对话流式输出
 

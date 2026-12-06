@@ -11,7 +11,7 @@ data class SkillItem(val id: Long, val name: String, val description: String, va
 data class AlarmItem(val id: Long, val label: String, val hour: Int, val minute: Int, val enabled: Boolean)
 data class EvoItem(val id: Long, val target: String, val payload: String, val status: String, val createdAt: Long)
 
-class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
+class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, created_at INTEGER)")
@@ -26,7 +26,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
         db.execSQL("CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, trigger_at INTEGER DEFAULT 0, repeat_rule TEXT DEFAULT '', last_run INTEGER DEFAULT 0, allow_write INTEGER DEFAULT 0, priority INTEGER DEFAULT 1)")
         db.execSQL("CREATE TABLE summaries(conversation_id INTEGER PRIMARY KEY, content TEXT, upto_id INTEGER, updated_at INTEGER)")
         db.execSQL("CREATE TABLE task_records(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, request TEXT, tool_log TEXT, reply TEXT, created_at INTEGER)")
+        db.execSQL("CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
+        db.execSQL("CREATE TABLE run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
         db.execSQL("CREATE INDEX idx_msg_conv ON messages(conversation_id)")
+        db.execSQL("CREATE INDEX idx_step_run ON run_steps(run_id)")
         db.execSQL("CREATE INDEX idx_rec_task ON task_records(task_id)")
     }
 
@@ -55,6 +58,11 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
         if (oldVersion < 8) {
             addColumnIfMissing(db, "tasks", "priority", "INTEGER DEFAULT 1")
         }
+        if (oldVersion < 9) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_step_run ON run_steps(run_id)")
+        }
     }
 
     /** 打开时自检：任何历史版本路径漏加的列，这里补齐，避免运行期 no such column */
@@ -65,6 +73,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
         addColumnIfMissing(db, "tasks", "repeat_rule", "TEXT DEFAULT ''")
         addColumnIfMissing(db, "tasks", "last_run", "INTEGER DEFAULT 0")
         addColumnIfMissing(db, "tasks", "allow_write", "INTEGER DEFAULT 0")
+        runCatching {
+            db.execSQL("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
+        }
     }
 
     private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, def: String) {
@@ -320,6 +332,116 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
             put("trigger_at", triggerAt); put("repeat_rule", repeatRule); put("priority", priority.coerceIn(0, 2))
         }
         return writableDatabase.insert("tasks", null, cv)
+    }
+
+    // ---------- 持久化 workflow（runs / run_steps） ----------
+
+    fun startRun(
+        convId: Long, taskId: Long, kind: String, userText: String,
+        imageUrl: String?, budget: Int
+    ): Long {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("conv_id", convId); put("task_id", taskId); put("kind", kind)
+            put("user_text", userText); put("image_url", imageUrl)
+            put("status", com.pagent.app.core.agent.Workflow.RUNNING)
+            put("step", 0); put("budget", budget); put("attempt", 0)
+            put("created_at", now); put("updated_at", now)
+        }
+        val id = writableDatabase.insert("runs", null, cv)
+        appendStep(id, -1, "user", userText)
+        return id
+    }
+
+    fun appendStep(runId: Long, idx: Int, role: String, content: String) {
+        if (runId <= 0) return
+        val cv = ContentValues().apply {
+            put("run_id", runId); put("idx", idx); put("role", role)
+            put("content", content); put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("run_steps", null, cv)
+        touchRun(runId, maxOf(idx, 0))
+    }
+
+    fun touchRun(runId: Long, step: Int) {
+        if (runId <= 0) return
+        val cv = ContentValues().apply {
+            put("step", step); put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("runs", cv, "id=?", arrayOf(runId.toString()))
+    }
+
+    fun finishRun(runId: Long, status: String, error: String = "") {
+        if (runId <= 0) return
+        val cv = ContentValues().apply {
+            put("status", status); put("error", error); put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("runs", cv, "id=?", arrayOf(runId.toString()))
+    }
+
+    fun bumpAttempt(runId: Long) {
+        if (runId <= 0) return
+        writableDatabase.execSQL("UPDATE runs SET attempt = attempt + 1, updated_at = ? WHERE id = ?",
+            arrayOf(System.currentTimeMillis(), runId))
+    }
+
+    fun runsByStatus(status: String): List<com.pagent.app.core.agent.Workflow.RunData> = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT id,conv_id,task_id,kind,user_text,image_url,status,step,budget,attempt,updated_at FROM runs WHERE status=? ORDER BY id",
+            arrayOf(status)
+        ).use { c ->
+            val out = mutableListOf<com.pagent.app.core.agent.Workflow.RunData>()
+            while (c.moveToNext()) out.add(
+                com.pagent.app.core.agent.Workflow.RunData(
+                    id = c.getLong(0), convId = c.getLong(1), taskId = c.getLong(2),
+                    kind = c.getString(3).orEmpty(), userText = c.getString(4).orEmpty(),
+                    imageUrl = c.getString(5), status = c.getString(6).orEmpty(),
+                    step = c.getInt(7), budget = c.getInt(8), attempt = c.getInt(9),
+                    updatedAt = c.getLong(10)
+                )
+            )
+            out
+        }
+    }.getOrDefault(emptyList())
+
+    fun runById(runId: Long): com.pagent.app.core.agent.Workflow.RunData? = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT id,conv_id,task_id,kind,user_text,image_url,status,step,budget,attempt,updated_at FROM runs WHERE id=?",
+            arrayOf(runId.toString())
+        ).use { c ->
+            if (!c.moveToNext()) return@use null
+            com.pagent.app.core.agent.Workflow.RunData(
+                id = c.getLong(0), convId = c.getLong(1), taskId = c.getLong(2),
+                kind = c.getString(3).orEmpty(), userText = c.getString(4).orEmpty(),
+                imageUrl = c.getString(5), status = c.getString(6).orEmpty(),
+                step = c.getInt(7), budget = c.getInt(8), attempt = c.getInt(9),
+                updatedAt = c.getLong(10)
+            )
+        }
+    }.getOrNull()
+
+    fun steps(runId: Long): List<com.pagent.app.core.agent.Workflow.StepData> = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT idx,role,content FROM run_steps WHERE run_id=? ORDER BY idx ASC, id ASC",
+            arrayOf(runId.toString())
+        ).use { c ->
+            val out = mutableListOf<com.pagent.app.core.agent.Workflow.StepData>()
+            while (c.moveToNext()) out.add(
+                com.pagent.app.core.agent.Workflow.StepData(c.getInt(0), c.getString(1).orEmpty(), c.getString(2).orEmpty())
+            )
+            out
+        }
+    }.getOrDefault(emptyList())
+
+    fun cleanupRuns(keepDays: Int = 7) {
+        runCatching {
+            val cut = System.currentTimeMillis() - keepDays * 24L * 3600 * 1000
+            writableDatabase.delete("runs", "status<>? AND updated_at < ?",
+                arrayOf(com.pagent.app.core.agent.Workflow.RUNNING, cut.toString()))
+            writableDatabase.execSQL(
+                "DELETE FROM run_steps WHERE run_id NOT IN (SELECT id FROM runs)"
+            )
+        }
     }
 
     fun taskById(id: Long): TaskRow? = tasks().firstOrNull { it.id == id }
