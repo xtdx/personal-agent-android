@@ -31,7 +31,10 @@ class AuthActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 8)
         })
         root.addView(TextView(this).apply {
-            text = if (registered) "登录你的账号" else "创建本地账号，数据只存在这台手机"
+            text = if (registered)
+                "当前账号：${auth.userName()}，点下面直接进入"
+            else
+                "填个名字就能用，不需要密码。数据只存在这台手机"
             textSize = 13f
             setPadding(0, 0, 0, 32)
         })
@@ -44,42 +47,37 @@ class AuthActivity : AppCompatActivity() {
 
         val nickname = if (!registered) field("昵称，例如 小林") else null
         val city = if (!registered) field("常驻城市，例如 杭州") else null
-        val user = field("账号")
-        val pass = field("密码（至少 6 位）", true)
+        val user = if (!registered) field("账号，例如 lin") else null
 
         root.addView(Button(this).apply {
-            text = if (registered) "登录" else "注册并继续"
+            text = if (registered) "进入" else "开始使用"
             setOnClickListener {
-                val u = user.text.toString().trim()
-                val p = pass.text.toString().trim()
                 if (registered) {
-                    if (auth.login(u, p)) {
-                        goNext()
-                    } else {
-                        Toast.makeText(this@AuthActivity, "账号或密码不正确", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    if (p.length < 6) {
-                        Toast.makeText(this@AuthActivity, "密码至少 6 位", Toast.LENGTH_SHORT).show()
-                        return@setOnClickListener
-                    }
-                    if (!auth.register(u, p)) {
-                        Toast.makeText(this@AuthActivity, "账号不能为空", Toast.LENGTH_SHORT).show()
-                        return@setOnClickListener
-                    }
-                    val basics = listOfNotNull(
-                        nickname?.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { "昵称：$it" },
-                        city?.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { "常驻城市：$it" }
-                    ).joinToString("；")
-                    if (basics.isNotBlank()) settings.saveProfileBasics(basics)
-                    startActivity(Intent(this@AuthActivity, OnboardingActivity::class.java))
-                    finish()
+                    auth.enter()
+                    goNext()
+                    return@setOnClickListener
                 }
+                val u = user?.text?.toString()?.trim().orEmpty()
+                if (u.isEmpty()) {
+                    Toast.makeText(this@AuthActivity, "先填个账号名", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (!auth.register(u)) {
+                    Toast.makeText(this@AuthActivity, "账号不能为空", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val basics = listOfNotNull(
+                    nickname?.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { "昵称：$it" },
+                    city?.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { "常驻城市：$it" }
+                ).joinToString("；")
+                if (basics.isNotBlank()) settings.saveProfileBasics(basics)
+                startActivity(Intent(this@AuthActivity, OnboardingActivity::class.java))
+                finish()
             }
         })
 
         root.addView(TextView(this).apply {
-            text = "账号与密码仅保存在本机，不联网、不上传；卸载即清除。"
+            text = "账号信息仅保存在本机，不联网、不上传；卸载即清除。"
             textSize = 11f
             setPadding(0, 24, 0, 0)
         })

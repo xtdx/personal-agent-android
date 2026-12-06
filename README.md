@@ -57,7 +57,7 @@ export ANDROID_HOME=/path/to/android-sdk
 
 签名：复制 `keystore.properties.example` 为 `keystore.properties` 并填入口令；`keystore.properties` 与 `.jks` 均已被 `.gitignore` 排除。
 
-首次启动：注册本地账号 → 初始化向导（申请短信/日历/通知权限，采最近短信、14 天日程、邮件、闹钟）→ 生成画像与记忆点 → 进对话；再到「设置」选供应商（DeepSeek / 智谱 GLM / Kimi，或自定义）→ 填 API Key → 点「拉取可用模型列表」→ 下拉选模型。地址会自动填好，不用查文档。
+首次启动：填个账号名（无需密码） → 初始化向导（申请短信/日历/通知权限，采最近短信、14 天日程、邮件、闹钟）→ 生成画像与记忆点 → 进对话；再到「设置」选供应商（DeepSeek / 智谱 GLM / Kimi，或自定义）→ 填 API Key → 点「拉取可用模型列表」→ 下拉选模型。地址会自动填好，不用查文档。
 
 ## 架构
 

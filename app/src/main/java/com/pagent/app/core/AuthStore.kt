@@ -1,22 +1,21 @@
 package com.pagent.app.core
 
 import android.content.Context
-import android.util.Base64
-import java.security.MessageDigest
-import java.security.SecureRandom
 
+/**
+ * 本地账号：只记录“这台手机是谁在用”，不做密码校验。
+ * 数据本来就在本机，多一道密码只会挡住自己。
+ */
 class AuthStore(context: Context) {
     private val sp = context.getSharedPreferences("pa_auth", Context.MODE_PRIVATE)
 
-    fun isRegistered(): Boolean = sp.getString("hash", null) != null
+    fun isRegistered(): Boolean = sp.getString("user", null) != null
 
-    fun register(user: String, password: String): Boolean {
-        if (user.isBlank() || password.length < 6) return false
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+    /** 注册：只需一个账号名，登记完即视为已登录 */
+    fun register(user: String): Boolean {
+        if (user.isBlank()) return false
         sp.edit()
             .putString("user", user)
-            .putString("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
-            .putString("hash", hash(password, salt))
             .putLong("created", System.currentTimeMillis())
             .putBoolean("loggedIn", true)
             .putBoolean("onboarded", false)
@@ -24,13 +23,9 @@ class AuthStore(context: Context) {
         return true
     }
 
-    fun login(user: String, password: String): Boolean {
-        val savedUser = sp.getString("user", "").orEmpty()
-        if (savedUser != user) return false
-        val salt = Base64.decode(sp.getString("salt", "").orEmpty(), Base64.NO_WRAP)
-        val ok = hash(password, salt) == sp.getString("hash", "")
-        if (ok) sp.edit().putBoolean("loggedIn", true).apply()
-        return ok
+    /** 已注册过的设备，直接进入 */
+    fun enter() {
+        sp.edit().putBoolean("loggedIn", true).apply()
     }
 
     fun isLoggedIn(): Boolean = sp.getBoolean("loggedIn", false)
@@ -42,11 +37,4 @@ class AuthStore(context: Context) {
     var onboarded: Boolean
         get() = sp.getBoolean("onboarded", false)
         set(v) { sp.edit().putBoolean("onboarded", v).apply() }
-
-    private fun hash(password: String, salt: ByteArray): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        md.update(salt)
-        md.update(password.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(md.digest(), Base64.NO_WRAP)
-    }
 }
