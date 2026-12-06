@@ -20,20 +20,26 @@ jobs:
           distribution: temurin
           java-version: '11'
 
-      # setup-android 的 sdkmanager 需要 JDK 17+，所以再装一个 17 作为当前 JAVA_HOME
+      # sdkmanager 需要 JDK 17+，作为当前 JAVA_HOME
       - name: Set up JDK 17 for sdkmanager
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # 不用 setup-android：它会去装已被 Google 下架的 "tools" 包而失败。
+      # runner 自带 Android SDK，直接用预装的 sdkmanager 装我们需要的组件。
+      - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKM="$(find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -1)"
+          if [ -z "$SDKM" ]; then echo "找不到 sdkmanager"; ls -R "$SDK" | head -50; exit 1; fi
+          echo "sdkmanager: $SDKM"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -62,5 +68,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
-          path: app/build/reports/tests/
+          path: |
+            app/build/reports/tests/
+            app/build/outputs/logs/
           if-no-files-found: ignore
