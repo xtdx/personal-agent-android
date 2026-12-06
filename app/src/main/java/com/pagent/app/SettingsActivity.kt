@@ -8,6 +8,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -50,11 +51,118 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         label("模型接口")
-        val provider = field("供应商 id（glm/minimax/kimi/deepseek/custom）", cfg?.providerId ?: "glm")
-        val baseUrl = field("接口地址", cfg?.baseUrl ?: ProviderPresets.byId("glm").baseUrl)
-        val apiKey = field("API Key", cfg?.apiKey ?: "", true)
-        val textModel = field("文本模型", cfg?.textModel ?: ProviderPresets.byId("glm").textModel)
-        val visionModel = field("多模态模型（可留空）", cfg?.visionModel ?: "")
+        label("① 选供应商")
+        var preset = ProviderPresets.pickable(cfg?.providerId)
+        val providerSpinner = Spinner(this).apply {
+            adapter = android.widget.ArrayAdapter(
+                this@SettingsActivity,
+                android.R.layout.simple_spinner_item,
+                ProviderPresets.PICKER.map { it.label }
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(ProviderPresets.PICKER.indexOf(preset).coerceAtLeast(0))
+        }
+        root.addView(providerSpinner)
+        val providerHint = TextView(this).apply {
+            text = "选好供应商会自动填好接口地址，不用手敲"
+            textSize = 12f
+            setPadding(0, 4, 0, 0)
+        }
+        root.addView(providerHint)
+
+        val baseUrl = field("接口地址（选供应商后自动填）", cfg?.baseUrl ?: preset.baseUrl)
+        val apiKey = field("API Key（只保存在本机）", cfg?.apiKey ?: "", true)
+
+        label("② 填 API Key 后点这里拉取模型")
+        val fetchBtn = Button(this).apply { text = "拉取可用模型列表" }
+        root.addView(fetchBtn)
+        val fetchStatus = TextView(this).apply {
+            text = "拉取后可直接在下拉框里选，不用记模型名"
+            textSize = 12f
+            setPadding(0, 4, 0, 8)
+        }
+        root.addView(fetchStatus)
+
+        label("③ 选模型")
+        val textModel = field("模型名（可直接输入，也可从下拉框选）", cfg?.textModel ?: preset.textModel)
+        val modelNames = mutableListOf<String>()
+        val modelSpinner = Spinner(this)
+        root.addView(modelSpinner)
+        val modelAdapter = android.widget.ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            modelNames
+        ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        modelSpinner.adapter = modelAdapter
+        modelSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                modelNames.getOrNull(position)?.let { textModel.setText(it) }
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+
+        val visionModel = field("多模态模型（可留空，留空表示不支持图片）", cfg?.visionModel ?: "")
+
+        // 切换供应商：自动补地址；自定义则放开手填
+        var firstCallback = true
+        providerSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                val next = ProviderPresets.PICKER[position]
+                // 页面打开时的首次回调不覆盖用户已保存的地址与模型名
+                if (firstCallback) {
+                    firstCallback = false
+                    preset = next
+                    baseUrl.isEnabled = next.id == "custom"
+                    return
+                }
+                val wasAuto = preset.id != "custom" && baseUrl.text.toString().trim() == preset.baseUrl
+                preset = next
+                if (next.id != "custom") {
+                    baseUrl.setText(next.baseUrl)
+                    baseUrl.isEnabled = false
+                    if (textModel.text.toString().trim().isEmpty() || wasAuto) textModel.setText(next.textModel)
+                    providerHint.text = "已自动填写接口地址，只需补 API Key"
+                } else {
+                    if (wasAuto) baseUrl.setText("")
+                    baseUrl.isEnabled = true
+                    providerHint.text = "自定义接口：地址、Key、模型名都自己填"
+                }
+                modelNames.clear()
+                modelAdapter.notifyDataSetChanged()
+                fetchStatus.text = "拉取后可直接在下拉框里选，不用记模型名"
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+        if (preset.id == "custom") baseUrl.isEnabled = true
+
+        fetchBtn.setOnClickListener {
+            val url = baseUrl.text.toString().trim()
+            val key = apiKey.text.toString().trim()
+            if (url.isEmpty()) {
+                Toast.makeText(this, "先把接口地址填上", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            fetchBtn.isEnabled = false
+            fetchStatus.text = "正在拉取…"
+            Thread {
+                val list = com.pagent.app.core.llm.ModelCatalog.fetch(url, key)
+                runOnUiThread {
+                    fetchBtn.isEnabled = true
+                    modelNames.clear()
+                    modelNames.addAll(list)
+                    modelAdapter.notifyDataSetChanged()
+                    if (list.isEmpty()) {
+                        fetchStatus.text = "没拉到模型（Key 不对或该供应商不支持 /models），直接在模型名里手填即可"
+                    } else {
+                        fetchStatus.text = "拉到 ${list.size} 个模型，点下面的下拉框选择"
+                        val cur = textModel.text.toString().trim()
+                        val idx = list.indexOf(cur)
+                        if (idx > 0) modelSpinner.setSelection(idx)
+                    }
+                }
+            }.start()
+        }
 
         label("语音与行为")
         val ttsSwitch = Switch(this).apply { text = "自动朗读回复"; isChecked = store.ttsEnabled }
@@ -214,11 +322,12 @@ class SettingsActivity : AppCompatActivity() {
             setOnClickListener {
                 store.save(
                     ModelConfig(
-                        providerId = provider.text.toString().trim(),
-                        label = provider.text.toString().trim(),
+                        providerId = preset.id,
+                        label = preset.label,
                         baseUrl = baseUrl.text.toString().trim(),
                         apiKey = apiKey.text.toString().trim(),
-                        textModel = textModel.text.toString().trim(),
+                        textModel = textModel.text.toString().trim()
+                            .ifEmpty { preset.textModel },
                         visionModel = visionModel.text.toString().trim(),
                         supportsVision = visionModel.text.toString().trim().isNotEmpty()
                     )

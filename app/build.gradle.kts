@@ -18,8 +18,8 @@ android {
         applicationId = "com.pagent.app"
         minSdk = 26
         targetSdk = 33
-        versionCode = 27
-        versionName = "0.31"
+        versionCode = 28
+        versionName = "0.32"
     }
 
     signingConfigs {
@@ -63,4 +63,6 @@ dependencies {
     implementation("com.sun.mail:android-mail:1.6.7")
     implementation("com.sun.mail:android-activation:1.6.7")
     testImplementation("junit:junit:4.13.2")
+    // JVM 单测里 org.json 需要真实实现（android.jar 的是空壳）
+    testImplementation("org.json:json:20231013")
 }

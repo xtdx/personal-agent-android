@@ -37,5 +37,17 @@ object ProviderPresets {
         ProviderPreset("custom", "自定义接口", "", "", "")
     )
 
+    /** 设置页下拉里出现的供应商，按新手最常用顺序排 */
+    val PICKER: List<ProviderPreset> = listOf(
+        PRESETS.first { it.id == "deepseek" },
+        PRESETS.first { it.id == "glm" },
+        PRESETS.first { it.id == "kimi" },
+        PRESETS.first { it.id == "custom" }
+    )
+
+    /** 旧配置里的供应商（如 minimax）不在下拉里，按自定义处理，但地址与 Key 保留 */
+    fun pickable(id: String?): ProviderPreset =
+        PICKER.firstOrNull { it.id == id } ?: PICKER.last()
+
     fun byId(id: String): ProviderPreset = PRESETS.firstOrNull { it.id == id } ?: PRESETS.last()
 }
