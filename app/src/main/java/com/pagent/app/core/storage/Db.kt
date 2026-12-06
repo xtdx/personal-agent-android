@@ -23,7 +23,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
         db.execSQL("CREATE TABLE profile(id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, updated_at INTEGER)")
         db.execSQL("CREATE TABLE alarms(id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, hour INTEGER, minute INTEGER, enabled INTEGER, created_at INTEGER)")
         db.execSQL("CREATE TABLE notifications(id INTEGER PRIMARY KEY AUTOINCREMENT, pkg TEXT, title TEXT, body TEXT, created_at INTEGER)")
-        db.execSQL("CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, trigger_at INTEGER DEFAULT 0, repeat_rule TEXT DEFAULT '', last_run INTEGER DEFAULT 0, allow_write INTEGER DEFAULT 0)")
+        db.execSQL("CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, trigger_at INTEGER DEFAULT 0, repeat_rule TEXT DEFAULT '', last_run INTEGER DEFAULT 0, allow_write INTEGER DEFAULT 0, priority INTEGER DEFAULT 1)")
         db.execSQL("CREATE TABLE summaries(conversation_id INTEGER PRIMARY KEY, content TEXT, upto_id INTEGER, updated_at INTEGER)")
         db.execSQL("CREATE TABLE task_records(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, request TEXT, tool_log TEXT, reply TEXT, created_at INTEGER)")
         db.execSQL("CREATE INDEX idx_msg_conv ON messages(conversation_id)")
@@ -40,9 +40,6 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
         if (oldVersion < 4) {
             db.execSQL("CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER)")
         }
-        if (oldVersion < 8) {
-            runCatching { db.execSQL("ALTER TABLE tasks ADD COLUMN priority INTEGER DEFAULT 1") }
-        }
         if (oldVersion < 7) {
             db.execSQL("CREATE TABLE IF NOT EXISTS summaries(conversation_id INTEGER PRIMARY KEY, content TEXT, upto_id INTEGER, updated_at INTEGER)")
         }
@@ -55,6 +52,31 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 8) {
                 runCatching { db.execSQL("ALTER TABLE tasks ADD COLUMN $col") }
             }
         }
+        if (oldVersion < 8) {
+            addColumnIfMissing(db, "tasks", "priority", "INTEGER DEFAULT 1")
+        }
+    }
+
+    /** 打开时自检：任何历史版本路径漏加的列，这里补齐，避免运行期 no such column */
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        addColumnIfMissing(db, "tasks", "priority", "INTEGER DEFAULT 1")
+        addColumnIfMissing(db, "tasks", "trigger_at", "INTEGER DEFAULT 0")
+        addColumnIfMissing(db, "tasks", "repeat_rule", "TEXT DEFAULT ''")
+        addColumnIfMissing(db, "tasks", "last_run", "INTEGER DEFAULT 0")
+        addColumnIfMissing(db, "tasks", "allow_write", "INTEGER DEFAULT 0")
+    }
+
+    private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, def: String) {
+        val exists = runCatching {
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                var found = false
+                while (c.moveToNext()) if (nameIdx >= 0 && c.getString(nameIdx) == column) { found = true; break }
+                found
+            }
+        }.getOrDefault(true)
+        if (!exists) runCatching { db.execSQL("ALTER TABLE $table ADD COLUMN $column $def") }
     }
 
     fun createConversation(title: String): Long {
