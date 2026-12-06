@@ -3,13 +3,11 @@
 > 一个跑在自己手机上的个人 Agent：能对话、能听会说、能看图、能调工具、能记住你、能定时主动办事。
 > 纯 Kotlin + 原生 Android，单模块，安装包约 5 MB，无跨语言运行时。
 
-[![Android CI](https://github.com/USER/REPO/actions/workflows/android.yml/badge.svg)](https://github.com/USER/REPO/actions/workflows/android.yml)
+[![Android CI](https://github.com/xtdx/personal-agent-android/actions/workflows/android.yml/badge.svg)](https://github.com/xtdx/personal-agent-android/actions/workflows/android.yml)
 ![minSdk](https://img.shields.io/badge/minSdk-26-blue)
 ![targetSdk](https://img.shields.io/badge/targetSdk-33-blue)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.8.22-purple)
 ![License](https://img.shields.io/badge/license-MIT-green)
-
-> 上传前把上面徽章里的 `USER/REPO` 换成你的仓库地址，不需要徽章就整段删掉。
 
 ## 为什么是原生 Android
 
