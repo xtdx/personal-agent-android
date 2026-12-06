@@ -14,6 +14,12 @@ import org.json.JSONObject
  */
 class TaskManager(private val db: Db, private val client: LlmClient) {
 
+    companion object {
+        /** 任务完成后的回调：由 platform 层注入，用于放行依赖它的下游任务 */
+        @JvmStatic
+        var onTaskDone: ((String) -> Unit)? = null
+    }
+
     fun tasks(): List<Db.TaskRow> = db.tasks()
 
     fun proactive(): List<Db.TaskRow> = ordered().filter { it.kind == "proactive" }
@@ -68,6 +74,7 @@ class TaskManager(private val db: Db, private val client: LlmClient) {
         if (done) {
             db.updateTask(taskId, status = "done")
             db.addTaskRecord(taskId, request, "", "〔自动判定完成〕" + obj.optString("reason"))
+            runCatching { onTaskDone?.invoke(task.title) }
         }
         return done
     }

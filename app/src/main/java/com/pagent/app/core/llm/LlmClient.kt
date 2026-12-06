@@ -28,7 +28,9 @@ class LlmClient {
         return if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
     }
 
-    private fun buildBody(config: ModelConfig, messages: List<ChatMessage>, useVision: Boolean): JSONObject {
+    private fun buildBody(
+        config: ModelConfig, messages: List<ChatMessage>, useVision: Boolean, stream: Boolean = false
+    ): JSONObject {
         val arr = JSONArray()
         for (m in messages) {
             val msg = JSONObject().put("role", m.role)
@@ -49,7 +51,7 @@ class LlmClient {
         return JSONObject()
             .put("model", model)
             .put("messages", arr)
-            .put("stream", false)
+            .put("stream", stream)
             .put("temperature", 0.7)
     }
 
@@ -90,6 +92,84 @@ class LlmClient {
             }
         } catch (e: IOException) {
             LlmResult.Failure("网络错误：${e.message}")
+        } catch (e: Exception) {
+            LlmResult.Failure("解析失败：${e.message}")
+        }
+    }
+
+    /**
+     * 流式对话（SSE）。逐块回调 [onDelta]，返回完整文本。
+     * 不支持流式的服务端返回非 event-stream 时，自动退回 [chat]。
+     * 注意：回调在调用线程上执行，UI 需要自行切主线程。
+     */
+    fun chatStream(
+        config: ModelConfig,
+        messages: List<ChatMessage>,
+        hasImage: Boolean = false,
+        onDelta: (String) -> Unit
+    ): LlmResult {
+        if (config.baseUrl.isBlank() || config.textModel.isBlank()) {
+            return LlmResult.Failure("尚未配置接口地址或模型名称")
+        }
+        if (config.apiKey.isBlank()) return LlmResult.Failure("尚未配置 API Key")
+        val useVision = hasImage && config.supportsVision
+        if (hasImage && !config.supportsVision) {
+            return LlmResult.Failure("当前模型不支持图片输入，请切换到多模态模型或改用文字描述")
+        }
+        val model = if (useVision && config.visionModel.isNotEmpty()) config.visionModel else config.textModel
+        val body = buildBody(config, messages, useVision, stream = true).toString()
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder()
+            .url(endpoint(config.baseUrl))
+            .addHeader("Authorization", "Bearer ${config.apiKey}")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "text/event-stream")
+            .post(body)
+            .build()
+        var emitted = false
+        return try {
+            http.newCall(request).execute().use { resp ->
+                val contentType = resp.header("Content-Type").orEmpty()
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    return LlmResult.Failure("接口返回 ${resp.code}：${raw.take(300)}")
+                }
+                // 服务端忽略 stream 参数，直接返回整包 JSON
+                if (contentType.contains("application/json")) {
+                    val raw = resp.body?.string().orEmpty()
+                    val json = runCatching { JSONObject(raw) }.getOrNull()
+                    val content = json?.optJSONArray("choices")?.optJSONObject(0)
+                        ?.optJSONObject("message")?.optString("content").orEmpty()
+                    if (content.isNotBlank()) onDelta(content)
+                    return if (content.isBlank()) LlmResult.Failure("返回内容为空")
+                    else LlmResult.Success(content, model)
+                }
+                val sb = StringBuilder()
+                val source = resp.body?.source() ?: return LlmResult.Failure("响应体为空")
+                source.use { src ->
+                    while (true) {
+                        val line = src.readUtf8Line() ?: break
+                        if (line.isEmpty()) continue
+                        if (!line.startsWith("data:")) continue
+                        val payload = line.removePrefix("data:").trim()
+                        if (payload == "[DONE]") break
+                        val piece = runCatching {
+                            val obj = JSONObject(payload)
+                            obj.optJSONArray("choices")?.optJSONObject(0)
+                                ?.optJSONObject("delta")?.optString("content").orEmpty()
+                        }.getOrDefault("")
+                        if (piece.isNotEmpty()) {
+                            emitted = true
+                            sb.append(piece)
+                            onDelta(piece)
+                        }
+                    }
+                }
+                if (sb.isBlank()) LlmResult.Failure("返回内容为空")
+                else LlmResult.Success(sb.toString(), model)
+            }
+        } catch (e: IOException) {
+            if (emitted) LlmResult.Failure("流式中断：${e.message}") else LlmResult.Failure("网络错误：${e.message}")
         } catch (e: Exception) {
             LlmResult.Failure("解析失败：${e.message}")
         }

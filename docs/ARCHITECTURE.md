@@ -35,6 +35,8 @@ core/
 → 记忆抽取（规则 + 模型）→ 任务完成判定 → 演化反思（可选）
 ```
 
+**流式输出**：主循环的对话请求走 `LlmClient.chatStream`（SSE），增量经 `StreamFilter` 过滤后回调 UI 逐字渲染。`StreamFilter` 先攒一小段判断这一轮是不是工具调用 JSON——是就整段吞掉（不展示 `{"tool":...}`），否则放行并转为透传；服务端忽略 `stream` 参数直接返回整包 JSON 时自动降级。工具调用后的收尾请求仍走非流式，避免最后一句闪一下。后台任务不注册流式回调，行为不变。
+
 **协议兼容**：主协议是单行 `{"tool":"x","args":{...}}`；DeepSeek 的 `<||DSML||...>`、OpenAI 的 `{"name","arguments"}`、`fn({...})` 都能解析，展示层会剥掉所有标签，避免把原始标记暴露给用户。
 
 ## 3. 调度：优先队列与子智能体
@@ -106,6 +108,8 @@ run_steps(id, run_id, idx, role, content, created_at)
 - 执行：`TaskRunner.enqueue()` 交 `AgentQueue`，P0 走 `PROACTIVE`、其余走 `BACKGROUND`，排队而非抢占线程。
 - `sync()`：新输入 → 与现有清单对账，输出 add/update/delete（重复、冲突合并，完成/取消直接删）。
 - 触发：`TaskScheduler` + `AlarmManager`（精确闹钟不可用时降级），`TaskAlarmReceiver` → `TaskRunner` 后台跑一轮完整 Agent，结果通知 + 广播回前台，按 `repeat_rule` 续排；开机 `BootReceiver` 重挂。
+- 依赖编排：`TaskGraph`（纯逻辑）按标题建依赖图。执行前若有未完成前置，任务置 `blocked` 并挂 10 分钟兜底检查；上游完成（自动判定或手动点完成）时 `releaseDependents()` 立刻把下游改回 `pending` 并入队，支持多级串联。找不到的前置任务视为已满足，避免改名/删任务把下游永久卡死。
+- 失败重试：跑失败按 `TaskGraph.backoffMillis()` 退避重排（5 → 10 → 20 分钟，上限 1 小时），默认最多 2 次；超限置 `failed` 并通知。成功的任务重置计数，并按 `repeat_rule` 续排下一次。
 - 完成判定：每轮针对任务做一次 JSON 判定，完成置 `done`（列表自动消失），并写「自动判定完成」记录。
 - 历史：`task_records` 落原始请求、工具链、回复，`history_grep` 做 LIKE 检索；保留期 1/3/6 个月，启动与切换时清理。
 

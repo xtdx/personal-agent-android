@@ -111,8 +111,13 @@ class TaskActivity : AppCompatActivity() {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val pTag = when (t.priority) { 0 -> "P0 紧急" ; 2 -> "P2 可延后"; else -> "P1 普通" }
+        val allNodes = manager.tasks().map {
+            com.pagent.app.core.task.TaskGraph.Node(it.id, it.title, com.pagent.app.core.task.TaskGraph.parseDeps(it.deps), it.status)
+        }
+        val selfNode = allNodes.firstOrNull { it.id == t.id }
+        val blockedDeps = selfNode?.let { com.pagent.app.core.task.TaskGraph.blockedBy(it, allNodes) } ?: emptyList()
         val title = TextView(this).apply {
-            text = "$order. ${t.title}  〔$pTag · ${t.status}〕"
+            text = "$order. ${t.title}  〔$pTag · ${t.status}${if (t.retryCount > 0) " · 已重试 ${t.retryCount}/${t.maxRetry}" else ""}〕"
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
         }
@@ -121,7 +126,13 @@ class TaskActivity : AppCompatActivity() {
             text = t.detail.take(200); textSize = 13f; setTextColor(Color.DKGRAY)
         })
         if (t.deps.isNotBlank()) box.addView(TextView(this).apply {
-            text = "依赖：${t.deps}"; textSize = 12f; setTextColor(Color.parseColor("#555555"))
+            text = "依赖：${t.deps}"
+            textSize = 12f
+            setTextColor(if (blockedDeps.isEmpty()) Color.parseColor("#0B6E4F") else Color.parseColor("#B3261E"))
+        })
+        if (blockedDeps.isNotEmpty()) box.addView(TextView(this).apply {
+            text = "等待上游完成：${blockedDeps.joinToString("、")}（完成后自动放行）"
+            textSize = 12f; setTextColor(Color.parseColor("#8A4B00"))
         })
         box.addView(TextView(this).apply {
             text = if (t.triggerAt > 0) {
@@ -140,7 +151,19 @@ class TaskActivity : AppCompatActivity() {
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bar.addView(Button(this).apply {
             text = "完成"
-            setOnClickListener { db.updateTask(t.id, status = "done"); render() }
+            setOnClickListener {
+                db.updateTask(t.id, status = "done", retryCount = 0)
+                com.pagent.app.platform.TaskRunner.releaseDependents(this@TaskActivity, t.title)
+                render()
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = if (t.status == "failed") "重跑" else "立即执行"
+            setOnClickListener {
+                db.updateTask(t.id, status = "pending", retryCount = 0, triggerAt = System.currentTimeMillis())
+                com.pagent.app.platform.TaskRunner.enqueue(this@TaskActivity, t.id)
+                render()
+            }
         })
         bar.addView(Button(this).apply {
             text = "调优先级"

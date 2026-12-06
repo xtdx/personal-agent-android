@@ -26,6 +26,10 @@ class AgentApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 任务完成即放行依赖它的下游任务
+        com.pagent.app.core.task.TaskManager.onTaskDone = { title ->
+            runCatching { TaskRunner.releaseDependents(this, title) }
+        }
         Thread({
             runCatching { recover() }
         }, "workflow-recover").apply { isDaemon = true }.start()

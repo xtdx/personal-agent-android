@@ -10,18 +10,50 @@ import com.pagent.app.core.agent.Tools
 import com.pagent.app.core.llm.LlmClient
 import com.pagent.app.core.sandbox.Sandbox
 import com.pagent.app.core.storage.Db
+import com.pagent.app.core.task.TaskGraph
 
 /** 到点任务的执行器：起一轮完整的 Agent 循环，把结果推通知，按需续排下一次。 */
 object TaskRunner {
     const val ACTION_TASK_RESULT = "com.pagent.app.TASK_RESULT"
 
-    /** 入队执行；优先级 0 的走 PROACTIVE（可被用户消息抢占） */
+    private fun nodes(db: Db): List<TaskGraph.Node> =
+        db.tasks().map { TaskGraph.Node(it.id, it.title, TaskGraph.parseDeps(it.deps), it.status) }
+
+    /** 入队执行；依赖没满足就先挂起，等上游完成再放行 */
     fun enqueue(context: Context, taskId: Long) {
         val app = context.applicationContext
         val db = Db(app)
         val task = db.taskById(taskId) ?: return
+        val all = nodes(db)
+        val node = all.firstOrNull { it.id == taskId } ?: return
+        val blocked = TaskGraph.blockedBy(node, all)
+        if (blocked.isNotEmpty()) {
+            db.updateTask(taskId, status = "blocked")
+            // 兜底：上游万一没被解锁，10 分钟后再看一次
+            TaskScheduler.schedule(app, taskId, System.currentTimeMillis() + 10 * 60 * 1000L)
+            return
+        }
+        if (task.status == "blocked") db.updateTask(taskId, status = "pending")
         val pri = if (task.priority == 0) AgentQueue.Pri.PROACTIVE else AgentQueue.Pri.BACKGROUND
         AgentQueue.submit(pri, "任务：${task.title}", "task-$taskId") { checkpoint -> run(app, taskId, checkpoint) }
+    }
+
+    /** 上游完成后放行下游：把被它卡住的任务改回 pending 并立刻排队 */
+    fun releaseDependents(context: Context, doneTitle: String) {
+        val app = context.applicationContext
+        val db = Db(app)
+        TaskGraph.dependentsOf(doneTitle, nodes(db)).forEach { dep ->
+            val stillBlocked = TaskGraph.blockedBy(
+                TaskGraph.Node(dep.id, dep.title, dep.deps, dep.status), nodes(db)
+            )
+            if (stillBlocked.isEmpty()) {
+                db.updateTask(dep.id, status = "pending")
+                db.taskById(dep.id)?.let { t ->
+                    db.updateTask(dep.id, triggerAt = System.currentTimeMillis())
+                    enqueue(app, dep.id)
+                }
+            }
+        }
     }
 
     fun run(context: Context, taskId: Long, checkpoint: () -> Boolean = { false }) {
@@ -61,13 +93,36 @@ object TaskRunner {
             runtime.run(cfg, convId, prompt, null, listener, maxStepsOverride = 10, taskIdSupplier = { task.id }, checkpoint = checkpoint)
         }
 
-        db.updateTask(task.id, lastRun = System.currentTimeMillis(), status = if (task.repeatRule.isNotBlank()) "pending" else "done")
-        Notifications.postAlert(
-            context,
-            (if (ok) "任务已完成：" else "任务未完成：") + task.title,
-            result.ifBlank { "已执行，无文字结果。" },
-            4000 + taskId.toInt()
-        )
+        val now = System.currentTimeMillis()
+        db.updateTask(task.id, lastRun = now)
+        if (ok) {
+            db.updateTask(task.id, retryCount = 0, status = if (task.repeatRule.isNotBlank()) "pending" else "done")
+            // 下游解锁：依赖本任务的任务现在可以跑了
+            runCatching { releaseDependents(context, task.title) }
+            Notifications.postAlert(
+                context, "任务已完成：" + task.title,
+                result.ifBlank { "已执行，无文字结果。" }, 4000 + taskId.toInt()
+            )
+        } else {
+            val retried = task.retryCount + 1
+            if (retried <= task.maxRetry) {
+                val waitMs = TaskGraph.backoffMillis(retried - 1)
+                db.updateTask(task.id, retryCount = retried, status = "pending", triggerAt = now + waitMs)
+                TaskScheduler.schedule(context.applicationContext, task.id, now + waitMs)
+                Notifications.postAlert(
+                    context, "任务失败，稍后重试：" + task.title,
+                    (result.ifBlank { "没有拿到结果。" }) + "\n第 $retried/${task.maxRetry} 次重试，约 ${waitMs / 60000} 分钟后。",
+                    4000 + taskId.toInt()
+                )
+            } else {
+                db.updateTask(task.id, status = "failed", retryCount = retried)
+                Notifications.postAlert(
+                    context, "任务已失败：" + task.title,
+                    (result.ifBlank { "重试后仍未拿到结果。" }) + "\n已重试 ${task.maxRetry} 次，可在任务页手动重跑。",
+                    4000 + taskId.toInt()
+                )
+            }
+        }
 
         runCatching {
             context.sendBroadcast(
@@ -79,10 +134,13 @@ object TaskRunner {
             )
         }
 
-        val next = TaskScheduler.nextOccurrence(task.triggerAt, task.repeatRule, System.currentTimeMillis())
-        if (next > 0) {
-            db.updateTask(task.id, triggerAt = next)
-            TaskScheduler.schedule(context, task.id, next)
+        // 只有真的跑成了才续排下一次；失败的走上面的退避重试
+        if (ok) {
+            val next = TaskScheduler.nextOccurrence(task.triggerAt, task.repeatRule, System.currentTimeMillis())
+            if (next > 0) {
+                db.updateTask(task.id, triggerAt = next)
+                TaskScheduler.schedule(context, task.id, next)
+            }
         }
     }
 }

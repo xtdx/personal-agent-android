@@ -11,7 +11,7 @@ data class SkillItem(val id: Long, val name: String, val description: String, va
 data class AlarmItem(val id: Long, val label: String, val hour: Int, val minute: Int, val enabled: Boolean)
 data class EvoItem(val id: Long, val target: String, val payload: String, val status: String, val createdAt: Long)
 
-class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
+class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 10) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, created_at INTEGER)")
@@ -23,7 +23,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
         db.execSQL("CREATE TABLE profile(id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, updated_at INTEGER)")
         db.execSQL("CREATE TABLE alarms(id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, hour INTEGER, minute INTEGER, enabled INTEGER, created_at INTEGER)")
         db.execSQL("CREATE TABLE notifications(id INTEGER PRIMARY KEY AUTOINCREMENT, pkg TEXT, title TEXT, body TEXT, created_at INTEGER)")
-        db.execSQL("CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, trigger_at INTEGER DEFAULT 0, repeat_rule TEXT DEFAULT '', last_run INTEGER DEFAULT 0, allow_write INTEGER DEFAULT 0, priority INTEGER DEFAULT 1)")
+        db.execSQL("CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, detail TEXT, deps TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, trigger_at INTEGER DEFAULT 0, repeat_rule TEXT DEFAULT '', last_run INTEGER DEFAULT 0, allow_write INTEGER DEFAULT 0, priority INTEGER DEFAULT 1, retry_count INTEGER DEFAULT 0, max_retry INTEGER DEFAULT 2)")
         db.execSQL("CREATE TABLE summaries(conversation_id INTEGER PRIMARY KEY, content TEXT, upto_id INTEGER, updated_at INTEGER)")
         db.execSQL("CREATE TABLE task_records(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, request TEXT, tool_log TEXT, reply TEXT, created_at INTEGER)")
         db.execSQL("CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
@@ -58,6 +58,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
         if (oldVersion < 8) {
             addColumnIfMissing(db, "tasks", "priority", "INTEGER DEFAULT 1")
         }
+        if (oldVersion < 10) {
+            addColumnIfMissing(db, "tasks", "retry_count", "INTEGER DEFAULT 0")
+            addColumnIfMissing(db, "tasks", "max_retry", "INTEGER DEFAULT 2")
+        }
         if (oldVersion < 9) {
             db.execSQL("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
             db.execSQL("CREATE TABLE IF NOT EXISTS run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
@@ -73,6 +77,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
         addColumnIfMissing(db, "tasks", "repeat_rule", "TEXT DEFAULT ''")
         addColumnIfMissing(db, "tasks", "last_run", "INTEGER DEFAULT 0")
         addColumnIfMissing(db, "tasks", "allow_write", "INTEGER DEFAULT 0")
+        addColumnIfMissing(db, "tasks", "retry_count", "INTEGER DEFAULT 0")
+        addColumnIfMissing(db, "tasks", "max_retry", "INTEGER DEFAULT 2")
         runCatching {
             db.execSQL("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
             db.execSQL("CREATE TABLE IF NOT EXISTS run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
@@ -303,19 +309,20 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
         val id: Long, val kind: String, val title: String, val detail: String,
         val deps: String, val status: String, val createdAt: Long, val updatedAt: Long,
         val triggerAt: Long = 0L, val repeatRule: String = "", val lastRun: Long = 0L,
-        val allowWrite: Boolean = false, val priority: Int = 1
+        val allowWrite: Boolean = false, val priority: Int = 1,
+        val retryCount: Int = 0, val maxRetry: Int = 2
     )
 
     fun tasks(): List<TaskRow> {
         val out = mutableListOf<TaskRow>()
         readableDatabase.rawQuery(
-            "SELECT id,kind,title,detail,deps,status,created_at,updated_at,trigger_at,repeat_rule,last_run,allow_write,priority FROM tasks WHERE status!='done' ORDER BY id",
+            "SELECT id,kind,title,detail,deps,status,created_at,updated_at,trigger_at,repeat_rule,last_run,allow_write,priority,retry_count,max_retry FROM tasks WHERE status!='done' ORDER BY id",
             null
         ).use { c ->
             while (c.moveToNext()) out.add(
                 TaskRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3).orEmpty(),
                     c.getString(4).orEmpty(), c.getString(5), c.getLong(6), c.getLong(7),
-                    c.getLong(8), c.getString(9).orEmpty(), c.getLong(10), c.getInt(11) == 1, c.getInt(12))
+                    c.getLong(8), c.getString(9).orEmpty(), c.getLong(10), c.getInt(11) == 1, c.getInt(12), c.getInt(13), c.getInt(14))
             )
         }
         return out
@@ -453,7 +460,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
         id: Long, title: String? = null, detail: String? = null, kind: String? = null,
         deps: String? = null, status: String? = null, triggerAt: Long? = null,
         repeatRule: String? = null, lastRun: Long? = null, allowWrite: Boolean? = null,
-        priority: Int? = null
+        priority: Int? = null, retryCount: Int? = null, maxRetry: Int? = null
     ) {
         val cv = ContentValues().apply {
             title?.let { put("title", it) }; detail?.let { put("detail", it) }
@@ -461,6 +468,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 9) {
             triggerAt?.let { put("trigger_at", it) }; repeatRule?.let { put("repeat_rule", it) }
             lastRun?.let { put("last_run", it) }; allowWrite?.let { put("allow_write", if (it) 1 else 0) }
             priority?.let { put("priority", it.coerceIn(0, 2)) }
+            retryCount?.let { put("retry_count", it) }
+            maxRetry?.let { put("max_retry", it) }
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.update("tasks", cv, "id=?", arrayOf(id.toString()))

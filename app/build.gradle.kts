@@ -18,8 +18,8 @@ android {
         applicationId = "com.pagent.app"
         minSdk = 26
         targetSdk = 33
-        versionCode = 26
-        versionName = "0.30"
+        versionCode = 27
+        versionName = "0.31"
     }
 
     signingConfigs {

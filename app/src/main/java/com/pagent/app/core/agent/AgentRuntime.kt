@@ -11,6 +11,9 @@ interface AgentListener {
     fun onAssistant(text: String)
     fun onToolEvent(line: String)
     fun onError(message: String)
+
+    /** 流式增量（仅对话主循环的非工具回复会走这里）。默认空实现，不影响后台任务 */
+    fun onAssistantDelta(delta: String) {}
 }
 
 class AgentRuntime(
@@ -69,9 +72,10 @@ class AgentRuntime(
         maxStepsOverride: Int? = null,
         taskIdSupplier: (() -> Long?)? = null,
         checkpoint: () -> Boolean = { false },
-        resumeRunId: Long = 0
+        resumeRunId: Long = 0,
+        streaming: Boolean = false
     ): Boolean = try {
-        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier, checkpoint, resumeRunId)
+        runInternal(cfg, convId, userText, imageDataUrl, listener, maxStepsOverride, taskIdSupplier, checkpoint, resumeRunId, streaming)
     } catch (e: Throwable) {
         listener.onError("执行异常：" + (e.message ?: e.javaClass.simpleName))
         false
@@ -86,7 +90,8 @@ class AgentRuntime(
         maxStepsOverride: Int?,
         taskIdSupplier: (() -> Long?)?,
         checkpoint: () -> Boolean,
-        resumeRunId: Long
+        resumeRunId: Long,
+        streaming: Boolean
     ): Boolean {
         val limit = maxStepsOverride ?: maxSteps
         // 主 agent 才能派生（子 agent 内 SubAgent.canSpawn 会拒绝嵌套）
@@ -141,7 +146,14 @@ class AgentRuntime(
                 }
                 return false
             }
-            val res = client.chat(cfg, msgs, imageDataUrl != null && step == 0)
+            val res = if (streaming) {
+                val filter = StreamFilter { piece -> listener.onAssistantDelta(piece) }
+                val r = client.chatStream(cfg, msgs, imageDataUrl != null && step == 0) { piece -> filter.feed(piece) }
+                filter.finish()
+                r
+            } else {
+                client.chat(cfg, msgs, imageDataUrl != null && step == 0)
+            }
             if (res is LlmResult.Failure) {
                 db.finishRun(runId, Workflow.FAILED, res.message.take(200))
                 listener.onError(res.message)

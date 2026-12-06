@@ -283,6 +283,31 @@ class MainActivity : AppCompatActivity() {
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
+    @Volatile
+    private var streaming = false
+
+    /** 流式增量：首块打上「Agent：」前缀，之后逐字追加 */
+    private fun streamDelta(delta: String) {
+        if (delta.isEmpty()) return
+        if (!streaming) {
+            streaming = true
+            sb.append("Agent：")
+        }
+        sb.append(delta)
+        transcript.text = sb.toString()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** 结束流式段落，返回是否真的流式输出过 */
+    private fun endStream(): Boolean {
+        if (!streaming) return false
+        streaming = false
+        sb.append("\n\n")
+        transcript.text = sb.toString()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        return true
+    }
+
     private fun append(line: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { append(line) }
@@ -340,21 +365,28 @@ class MainActivity : AppCompatActivity() {
         val listener = object : AgentListener {
             override fun onAssistant(text: String) {
                 main.post {
-                    append("Agent：$text")
+                    // 已经边流边显示过，就不再整段重贴
+                    if (!endStream()) append("Agent：$text")
                     if (settings.ttsEnabled) tts.speak(text)
                 }
+            }
+            override fun onAssistantDelta(delta: String) {
+                main.post { streamDelta(delta) }
             }
             override fun onToolEvent(line: String) {
                 main.post { append("〔工具〕$line") }
             }
             override fun onError(message: String) {
-                main.post { append("系统：$message") }
+                main.post {
+                    endStream()
+                    append("系统：$message")
+                }
             }
         }
         io.execute {
             val taskId = runCatching { taskIdRef.get(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
             val ok = try {
-                runtime.run(cfg, convId, req.text, req.imgUrl, listener, taskIdSupplier = { taskId })
+                runtime.run(cfg, convId, req.text, req.imgUrl, listener, taskIdSupplier = { taskId }, streaming = true)
             } catch (e: Throwable) {
                 listener.onError("执行异常：" + (e.message ?: e.javaClass.simpleName))
                 false
