@@ -16,6 +16,10 @@ sealed class LlmResult {
     data class Failure(val message: String) : LlmResult()
 }
 
+/** JSONObject.optString 遇到 JSON null 会返回字面量 "null"，这里统一挡掉 */
+private fun JSONObject.text(key: String): String =
+    if (!has(key) || isNull(key)) "" else optString(key).orEmpty()
+
 class LlmClient {
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -82,7 +86,7 @@ class LlmClient {
                 } else {
                     val json = JSONObject(raw)
                     val choices = json.optJSONArray("choices")
-                    val content = choices?.optJSONObject(0)?.optJSONObject("message")?.optString("content")
+                    val content = choices?.optJSONObject(0)?.optJSONObject("message")?.text("content")
                     if (content.isNullOrBlank()) {
                         LlmResult.Failure("返回内容为空：${raw.take(200)}")
                     } else {
@@ -139,7 +143,7 @@ class LlmClient {
                     val raw = resp.body?.string().orEmpty()
                     val json = runCatching { JSONObject(raw) }.getOrNull()
                     val content = json?.optJSONArray("choices")?.optJSONObject(0)
-                        ?.optJSONObject("message")?.optString("content").orEmpty()
+                        ?.optJSONObject("message")?.text("content").orEmpty()
                     if (content.isNotBlank()) onDelta(content)
                     return if (content.isBlank()) LlmResult.Failure("返回内容为空")
                     else LlmResult.Success(content, model)
@@ -156,8 +160,8 @@ class LlmClient {
                         val piece = runCatching {
                             val obj = JSONObject(payload)
                             obj.optJSONArray("choices")?.optJSONObject(0)
-                                ?.optJSONObject("delta")?.optString("content").orEmpty()
-                        }.getOrDefault("")
+                                ?.optJSONObject("delta")?.text("content")
+                        }.getOrNull().orEmpty()
                         if (piece.isNotEmpty()) {
                             emitted = true
                             sb.append(piece)

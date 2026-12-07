@@ -316,6 +316,8 @@ class AgentRuntime(
         t = Regex("""<\|?\|?DSML\|?\|?[^>]*>""").replace(t, "")
         t = t.replace("</", "").replace(">", "")
         t = Regex("""<\|?\|?[A-Za-z]+\|?\|?>""").replace(t, "")
+        // 兜底：上游把 JSON null 当正文灌下来时会堆成 "nullnullnull…"
+        t = Regex("""^(?:null\s*){3,}""").replace(t, "")
         return t.trim()
     }
 }
