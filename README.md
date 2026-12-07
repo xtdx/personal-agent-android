@@ -9,6 +9,8 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.8.22-purple)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
+**[⬇ 下载最新 APK](https://github.com/xtdx/personal-agent-android/releases/latest)**（签名一致，可直接覆盖安装升级）
+
 ## 为什么是原生 Android
 
 短信、通知监听、无障碍、前台常驻、精确闹钟这些能力，只有原生能稳定拿到。TypeScript / Python 方案在安卓上要么多带一个运行时（包体和保活都吃亏），要么仍需原生桥接——等于两套技术栈。所以选 Kotlin + 原生，`core` 层刻意不依赖 Android API，可以直接跑 JVM 单测。
