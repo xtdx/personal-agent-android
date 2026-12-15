@@ -10,6 +10,7 @@ import com.pagent.app.core.storage.Db
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         runCatching { TaskScheduler.rescheduleAll(context, Db(context)) }
+        runCatching { MonitorScheduler.rescheduleAll(context, Db(context)) }
         if (SettingsStore(context).alwaysOn) {
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, ProactiveService::class.java))

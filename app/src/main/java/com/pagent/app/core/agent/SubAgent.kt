@@ -69,7 +69,9 @@ object SubAgent {
                     "工具异常：${e.message}"
                 }
                 msgs.add(ChatMessage("assistant", text))
-                msgs.add(ChatMessage("user", "工具结果（$toolName）：\n${out.take(2500)}\n\n目标完成后直接给结论，不要再调用工具。"))
+                // 和主循环一致：标注无结果/失败，长结果落盘只留预览，别把子任务上下文撑满
+                val normalized = ToolResult.normalize(toolName, out, null, "sub")
+                msgs.add(ChatMessage("user", "工具结果（$toolName）：\n$normalized\n\n目标完成后直接给结论，不要再调用工具。"))
                 step++
             }
             if (lastToolText.isNotBlank()) {

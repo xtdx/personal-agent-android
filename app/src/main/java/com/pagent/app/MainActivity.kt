@@ -349,18 +349,24 @@ class MainActivity : AppCompatActivity() {
         turnRunning = true
         // 用户优先：若后台任务正在跑，让它下一步让路
         com.pagent.app.core.agent.AgentQueue.userTurnStarted()
+        // 轻量路由：闲聊/解释/翻译不背工具说明，也不必做任务对账（对账本身要调一次模型）
+        val route = com.pagent.app.core.agent.IntentRouter.route(req.text, req.imgUrl != null)
         val taskIdRef = java.util.concurrent.CompletableFuture<Long?>()
-        taskIo.execute {
-            val sync = runCatching { TaskManager(db, client).sync(cfg, req.shown) }
-                .getOrElse { TaskManager.SyncResult("任务对账失败：${it.message}", null) }
-            taskIdRef.complete(sync.taskId)
-            val summary = sync.summary
-            runCatching {
-                db.tasks().filter { it.triggerAt > 0 }.forEach { t ->
-                    com.pagent.app.platform.TaskScheduler.schedule(this, t.id, t.triggerAt)
+        if (route == com.pagent.app.core.agent.IntentRouter.Route.CHAT) {
+            taskIdRef.complete(null)
+        } else {
+            taskIo.execute {
+                val sync = runCatching { TaskManager(db, client).sync(cfg, req.shown) }
+                    .getOrElse { TaskManager.SyncResult("任务对账失败：${it.message}", null) }
+                taskIdRef.complete(sync.taskId)
+                val summary = sync.summary
+                runCatching {
+                    db.tasks().filter { it.triggerAt > 0 }.forEach { t ->
+                        com.pagent.app.platform.TaskScheduler.schedule(this, t.id, t.triggerAt)
+                    }
                 }
+                main.post { append("〔任务〕$summary") }
             }
-            main.post { append("〔任务〕$summary") }
         }
         val listener = object : AgentListener {
             override fun onAssistant(text: String) {
@@ -384,9 +390,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
         io.execute {
-            val taskId = runCatching { taskIdRef.get(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+            val taskId = if (route == com.pagent.app.core.agent.IntentRouter.Route.CHAT) null
+                else runCatching { taskIdRef.get(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
             val ok = try {
-                runtime.run(cfg, convId, req.text, req.imgUrl, listener, taskIdSupplier = { taskId }, streaming = true)
+                if (route == com.pagent.app.core.agent.IntentRouter.Route.CHAT) {
+                    runtime.runQuick(cfg, convId, req.text, req.imgUrl, listener, streaming = true)
+                } else {
+                    runtime.run(cfg, convId, req.text, req.imgUrl, listener, taskIdSupplier = { taskId }, streaming = true)
+                }
             } catch (e: Throwable) {
                 listener.onError("执行异常：" + (e.message ?: e.javaClass.simpleName))
                 false

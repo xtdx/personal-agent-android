@@ -79,7 +79,16 @@ class Tools(
         Spec("alarm_delete", "删除闹钟", "id: 闹钟 ID"),
         Spec("installed_apps", "列出已安装应用", "limit: 条数默认 120"),
         Spec("history_grep", "从历史任务记录里检索：原始请求 / 工具调用 / 回复都会命中", "query: 关键词, limit: 条数默认 8", 0),
-        Spec("request_permission", "申请系统权限（需用户确认后才会弹出系统框）", "name: sms/sms_send/calendar/notification/mic/contacts", 0)
+        Spec("request_permission", "申请系统权限（需用户确认后才会弹出系统框）", "name: sms/sms_send/calendar/notification/mic/contacts", 0),
+        Spec(
+            "monitor_add",
+            "创建条件监控：条件成立时才提醒你（盯降价、库存、网页更新）。比定时任务省电省 token",
+            "title, url, path（JSON 字段路径如 data.price，留空表示盯整页变化）, " +
+                "op（>/</>=/<=/==/!=/contains/not_contains）, value（阈值）, interval_min（默认 60，最小 15）",
+            0
+        ),
+        Spec("monitor_list", "列出正在运行的监控及其最近观测值", "无参数", 0),
+        Spec("monitor_remove", "删除一个监控", "id: monitor_list 返回的编号", 0)
     )
 
     fun dynamicSpecs(): List<Spec> {
@@ -228,6 +237,44 @@ class Tools(
                 else -> "发送失败：当前界面没有找到输入框或发送按钮，请先打开对应聊天"
             }
         }
+        "monitor_add" -> {
+            val url = args.optString("url").trim()
+            when {
+                !url.startsWith("http") -> "地址必须以 http 开头：$url"
+                else -> {
+                    val id = com.pagent.app.platform.MonitorEngine.create(
+                        context, db,
+                        title = args.optString("title").ifBlank { "监控 $url" },
+                        url = url,
+                        path = args.optString("path"),
+                        op = args.optString("op", ">").ifBlank { ">" },
+                        value = args.optString("value"),
+                        intervalMin = args.optInt("interval_min", 60)
+                    )
+                    val m = db.monitorById(id)
+                    "已创建监控 #$id：${com.pagent.app.core.monitor.Monitor.describe(m?.rule() ?: com.pagent.app.core.monitor.Monitor.Rule(url))}，" +
+                        "每 ${m?.intervalMin ?: 60} 分钟检查一次。基线：${m?.lastValue.orEmpty()}"
+                }
+            }
+        }
+        "monitor_list" -> {
+            val list = db.monitors().filter { it.active }
+            if (list.isEmpty()) "暂无监控。需要盯价格、库存或网页变化时用 monitor_add 创建"
+            else list.joinToString("\n") { m ->
+                "#${m.id} ${m.title}｜${com.pagent.app.core.monitor.Monitor.describe(m.rule())}｜" +
+                    "每 ${m.intervalMin} 分钟｜已命中 ${m.hits} 次｜最近：${m.lastValue.ifBlank { "尚未检查" }}"
+            }
+        }
+        "monitor_remove" -> {
+            val id = args.optLong("id", -1L)
+            val m = db.monitorById(id)
+            if (m == null) "没有该监控：$id"
+            else {
+                com.pagent.app.platform.MonitorScheduler.cancel(context, id)
+                db.deleteMonitor(id)
+                "已删除监控 #$id（${m.title}），不再检查"
+            }
+        }
         "skill_read" -> db.skills(true).firstOrNull { it.name == args.optString("name") }
             ?.let { "技能 ${it.name}\n${it.body}\n\n工具定义：${it.toolsJson}" } ?: "没有该技能"
         else -> runSkillTool(name, args)
@@ -320,7 +367,7 @@ class Tools(
             "time_now", "fs_list", "fs_read", "http_get", "weather", "web_search",
             "sms_list", "mail_list", "mail_read", "mail_unseen", "calendar_list",
             "alarm_list", "installed_apps", "memory_search", "history_grep",
-            "skill_read", "tool_load", "wechat_recent"
+            "skill_read", "tool_load", "wechat_recent", "monitor_list"
         )
 
         fun isReadOnly(name: String): Boolean = name in READ_ONLY

@@ -76,6 +76,8 @@ class TaskActivity : AppCompatActivity() {
         if (normal.isEmpty()) container.addView(hint("暂无普通任务。发送新需求后会自动对账更新。"))
         normal.forEachIndexed { i, t -> container.addView(row(t, i + 1)) }
 
+        renderMonitors()
+
         container.addView(Button(this).apply {
             text = "刷新"
             setOnClickListener { render() }
@@ -102,6 +104,44 @@ class TaskActivity : AppCompatActivity() {
         textSize = 13f
         setTextColor(Color.GRAY)
         setPadding(0, 8, 0, 8)
+    }
+
+    /** 条件监控：脚本自己判断，命中才叫醒 Agent */
+    private fun renderMonitors() {
+        val list = runCatching { db.monitors() }.getOrDefault(emptyList())
+        container.addView(section("条件监控（${list.size} 条，命中才提醒）", Color.parseColor("#7A3E9D")))
+        if (list.isEmpty()) {
+            container.addView(hint("暂无监控。跟 Agent 说「帮我盯着某商品降价」就会自动创建。"))
+            return
+        }
+        list.forEach { m ->
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 10, 0, 10)
+            }
+            box.addView(TextView(this).apply {
+                text = "#${m.id} ${m.title}"
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            box.addView(TextView(this).apply {
+                text = com.pagent.app.core.monitor.Monitor.describe(m.rule()) +
+                    "\n每 ${m.intervalMin} 分钟 · 已命中 ${m.hits} 次 · " +
+                    (if (m.state == "active") "运行中" else "已暂停") +
+                    "\n最近：${m.lastValue.ifBlank { "尚未检查" }}"
+                textSize = 12f
+                setTextColor(Color.DKGRAY)
+            })
+            box.addView(Button(this).apply {
+                text = "删除"
+                setOnClickListener {
+                    runCatching { com.pagent.app.platform.MonitorScheduler.cancel(this@TaskActivity, m.id) }
+                    db.deleteMonitor(m.id)
+                    render()
+                }
+            })
+            container.addView(box)
+        }
     }
 
     private fun row(t: Db.TaskRow, order: Int): LinearLayout {

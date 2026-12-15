@@ -11,7 +11,7 @@ data class SkillItem(val id: Long, val name: String, val description: String, va
 data class AlarmItem(val id: Long, val label: String, val hour: Int, val minute: Int, val enabled: Boolean)
 data class EvoItem(val id: Long, val target: String, val payload: String, val status: String, val createdAt: Long)
 
-class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 10) {
+class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 11) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, created_at INTEGER)")
@@ -28,6 +28,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 10) {
         db.execSQL("CREATE TABLE task_records(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, request TEXT, tool_log TEXT, reply TEXT, created_at INTEGER)")
         db.execSQL("CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
         db.execSQL("CREATE TABLE run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
+        db.execSQL("CREATE TABLE side_effects(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE, tool TEXT, args TEXT, status TEXT, attempts INTEGER DEFAULT 0, result TEXT, created_at INTEGER, updated_at INTEGER)")
+        db.execSQL("CREATE TABLE monitors(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url TEXT, path TEXT, op TEXT, value TEXT, interval_min INTEGER DEFAULT 60, state TEXT DEFAULT 'active', last_check INTEGER DEFAULT 0, last_value TEXT, last_hash TEXT, hits INTEGER DEFAULT 0, last_hit INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER)")
         db.execSQL("CREATE INDEX idx_msg_conv ON messages(conversation_id)")
         db.execSQL("CREATE INDEX idx_step_run ON run_steps(run_id)")
         db.execSQL("CREATE INDEX idx_rec_task ON task_records(task_id)")
@@ -62,6 +64,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 10) {
             addColumnIfMissing(db, "tasks", "retry_count", "INTEGER DEFAULT 0")
             addColumnIfMissing(db, "tasks", "max_retry", "INTEGER DEFAULT 2")
         }
+        if (oldVersion < 11) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS side_effects(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE, tool TEXT, args TEXT, status TEXT, attempts INTEGER DEFAULT 0, result TEXT, created_at INTEGER, updated_at INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS monitors(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url TEXT, path TEXT, op TEXT, value TEXT, interval_min INTEGER DEFAULT 60, state TEXT DEFAULT 'active', last_check INTEGER DEFAULT 0, last_value TEXT, last_hash TEXT, hits INTEGER DEFAULT 0, last_hit INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER)")
+        }
         if (oldVersion < 9) {
             db.execSQL("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
             db.execSQL("CREATE TABLE IF NOT EXISTS run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
@@ -82,6 +88,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 10) {
         runCatching {
             db.execSQL("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, task_id INTEGER, kind TEXT, user_text TEXT, image_url TEXT, status TEXT, step INTEGER DEFAULT 0, budget INTEGER DEFAULT 6, attempt INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER)")
             db.execSQL("CREATE TABLE IF NOT EXISTS run_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, idx INTEGER, role TEXT, content TEXT, created_at INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS side_effects(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE, tool TEXT, args TEXT, status TEXT, attempts INTEGER DEFAULT 0, result TEXT, created_at INTEGER, updated_at INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS monitors(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url TEXT, path TEXT, op TEXT, value TEXT, interval_min INTEGER DEFAULT 60, state TEXT DEFAULT 'active', last_check INTEGER DEFAULT 0, last_value TEXT, last_hash TEXT, hits INTEGER DEFAULT 0, last_hit INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER)")
         }
     }
 
@@ -554,6 +562,121 @@ class Db(context: Context) : SQLiteOpenHelper(context, "pa.db", null, 10) {
         writableDatabase.delete("messages", "created_at < ?", arrayOf(cutoff.toString()))
         writableDatabase.delete("task_records", "created_at < ?", arrayOf(cutoff.toString()))
         writableDatabase.delete("summaries", "updated_at < ?", arrayOf(cutoff.toString()))
+    }
+
+    // ---------- 副作用幂等（side_effects） ----------
+
+    data class SideEffectRow(
+        val key: String, val tool: String, val status: String,
+        val attempts: Int, val result: String
+    )
+
+    fun sideEffect(key: String): SideEffectRow? = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT key,tool,status,attempts,result FROM side_effects WHERE key=?",
+            arrayOf(key)
+        ).use { c ->
+            if (!c.moveToNext()) null
+            else SideEffectRow(c.getString(0), c.getString(1).orEmpty(), c.getString(2).orEmpty(), c.getInt(3), c.getString(4).orEmpty())
+        }
+    }.getOrNull()
+
+    /** 占位并累加尝试次数；用 INSERT OR IGNORE + UPDATE 保证并发安全 */
+    fun sideEffectBegin(key: String, tool: String, args: String) {
+        val now = System.currentTimeMillis()
+        writableDatabase.execSQL(
+            "INSERT OR IGNORE INTO side_effects(key,tool,args,status,attempts,result,created_at,updated_at) VALUES(?,?,?,'started',0,'',?,?)",
+            arrayOf(key, tool, args, now, now)
+        )
+        writableDatabase.execSQL(
+            "UPDATE side_effects SET attempts=attempts+1, status='started', updated_at=? WHERE key=?",
+            arrayOf(now, key)
+        )
+    }
+
+    fun sideEffectDone(key: String, result: String) {
+        writableDatabase.execSQL(
+            "UPDATE side_effects SET status='done', result=?, updated_at=? WHERE key=?",
+            arrayOf(result.take(2000), System.currentTimeMillis(), key)
+        )
+    }
+
+    fun sideEffectFailed(key: String, result: String) {
+        writableDatabase.execSQL(
+            "UPDATE side_effects SET status='failed', result=?, updated_at=? WHERE key=?",
+            arrayOf(result.take(2000), System.currentTimeMillis(), key)
+        )
+    }
+
+    /** 清理陈旧的幂等记录（超过 3 天） */
+    fun purgeSideEffects(keepDays: Int = 3) {
+        runCatching {
+            writableDatabase.delete(
+                "side_effects", "updated_at < ?",
+                arrayOf((System.currentTimeMillis() - keepDays * 24L * 3600 * 1000).toString())
+            )
+        }
+    }
+
+    // ---------- 条件监控（monitors） ----------
+
+    fun addMonitor(
+        title: String, url: String, path: String, op: String, value: String,
+        intervalMin: Int, lastHash: String = "", lastValue: String = ""
+    ): Long {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("title", title); put("url", url); put("path", path); put("op", op); put("value", value)
+            put("interval_min", intervalMin); put("state", "active")
+            put("last_check", 0L); put("last_value", lastValue); put("last_hash", lastHash)
+            put("hits", 0); put("created_at", now); put("updated_at", now)
+        }
+        return writableDatabase.insert("monitors", null, cv)
+    }
+
+    fun monitors(): List<com.pagent.app.core.monitor.MonitorRow> {
+        val out = mutableListOf<com.pagent.app.core.monitor.MonitorRow>()
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT id,title,url,path,op,value,interval_min,state,last_check,last_value,last_hash,hits,last_hit FROM monitors ORDER BY id",
+                null
+            ).use { c ->
+                while (c.moveToNext()) out.add(
+                    com.pagent.app.core.monitor.MonitorRow(
+                        id = c.getLong(0), title = c.getString(1).orEmpty(), url = c.getString(2).orEmpty(),
+                        path = c.getString(3).orEmpty(), op = c.getString(4).orEmpty(), value = c.getString(5).orEmpty(),
+                        intervalMin = c.getInt(6), state = c.getString(7).orEmpty(), lastCheck = c.getLong(8),
+                        lastValue = c.getString(9).orEmpty(), lastHash = c.getString(10).orEmpty(), hits = c.getInt(11),
+                        lastHit = c.getLong(12)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun monitorById(id: Long): com.pagent.app.core.monitor.MonitorRow? = monitors().firstOrNull { it.id == id }
+
+    fun updateMonitor(
+        id: Long, state: String? = null, lastCheck: Long? = null,
+        lastValue: String? = null, lastHash: String? = null, hits: Int? = null,
+        intervalMin: Int? = null, lastHit: Long? = null
+    ) {
+        val cv = ContentValues().apply {
+            state?.let { put("state", it) }
+            lastCheck?.let { put("last_check", it) }
+            lastValue?.let { put("last_value", it.take(500)) }
+            lastHash?.let { put("last_hash", it) }
+            hits?.let { put("hits", it) }
+            intervalMin?.let { put("interval_min", it.coerceAtLeast(15)) }
+            lastHit?.let { put("last_hit", it) }
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("monitors", cv, "id=?", arrayOf(id.toString()))
+    }
+
+    fun deleteMonitor(id: Long) {
+        writableDatabase.delete("monitors", "id=?", arrayOf(id.toString()))
     }
 
     fun notificationsSince(since: Long, limit: Int = 10): List<Triple<String, String, String>> {

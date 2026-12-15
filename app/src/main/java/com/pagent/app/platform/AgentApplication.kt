@@ -33,6 +33,10 @@ class AgentApplication : Application() {
         Thread({
             runCatching { recover() }
         }, "workflow-recover").apply { isDaemon = true }.start()
+        // 监控任务在进程重启后也要继续轮询，否则闹钟会丢
+        Thread({
+            runCatching { MonitorScheduler.rescheduleAll(this, Db(this)) }
+        }, "monitor-rearm").apply { isDaemon = true }.start()
     }
 
     private fun recover() {

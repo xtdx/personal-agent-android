@@ -59,6 +59,13 @@ class AgentRuntime(
             " 需要回忆以前做过什么、查过什么、结果如何时，用 history_grep 检索历史记录。")
         sb.append("\n\n复杂度分级：一步步就能查到的，自己做；需要多次检索、比对、汇总，或者会把中间过程撑满上下文的，" +
             "用 spawn_subagent 派给子智能体，brief 里写清目标、范围、验收标准，拿回结论再回答用户。子智能体只能读不能写。")
+        sb.append("\n\n工具结果的读法：\n")
+        sb.append("- 〔无结果〕确实没有数据。换条件或直接告诉用户没有，不要用同一参数反复调用。\n")
+        sb.append("- 〔失败〕调用失败。换参数、换方式或换工具；原样重试只会再失败一次。\n")
+        sb.append("- 〔长结果〕内容太长已存成文件。先用给的开头预览判断够不够，不够再用 fs_read 读那个文件。\n")
+        sb.append("- 〔已执行〕这个动作本轮已经做过，系统没有重复执行，直接用当时的结果。\n")
+        sb.append("\n长任务与监控：要长期盯着某个条件（降价、库存、页面更新），用 monitor_add 建一条监控，" +
+            "交给系统定时检查，命中时才叫你。不要用定时任务每小时跑一轮的方式盯价格。")
         sb.append("\n\n").append(Prompts.TOOL_PROTOCOL_HINT)
         return sb.toString()
     }
@@ -202,7 +209,7 @@ class AgentRuntime(
             ) {
                 "用户未同意该操作，已取消（${name}）。不要重复尝试，改为说明需要用户手动完成。"
             } else {
-                try { tools.execute(name, args) } catch (e: Exception) { "工具异常：${e.message}" }
+                executeGuarded(name, args, runId, step)
             }
             toolLog.append("- ").append(name).append("(").append(args.toString().take(200)).append(") → ")
                 .append(result.take(600).replace("\n", " ")).append("\n")
@@ -251,6 +258,96 @@ class AgentRuntime(
         db.finishRun(runId, Workflow.FAILED, "达到步数上限")
         listener.onError("已达到单轮工具调用上限（$limit 步）")
         return false
+    }
+
+    /**
+     * 执行一个工具，顺带做两件事：
+     * 1. 副作用幂等：短信/邮件/日程这类改不了的动作，同一轮里不重复发出
+     * 2. 结果归一化：标注「无结果 / 失败 / 长结果」，长结果落盘只留预览
+     */
+    private fun executeGuarded(name: String, args: JSONObject, runId: Long, step: Int): String {
+        val raw: String
+        if (Idempotency.guarded(name)) {
+            val key = Idempotency.key(runId, name, args)
+            val prior = db.sideEffect(key)?.let {
+                Idempotency.Prior(it.status, it.attempts, it.result)
+            }
+            raw = when (Idempotency.decide(prior)) {
+                Idempotency.Decision.REUSE -> Idempotency.reuseNotice(prior?.result.orEmpty())
+                Idempotency.Decision.BLOCK -> Idempotency.blockNotice(name)
+                Idempotency.Decision.EXECUTE -> {
+                    db.sideEffectBegin(key, name, args.toString())
+                    val text = runTool(name, args)
+                    if (ToolResult.isFailure(text)) db.sideEffectFailed(key, text) else db.sideEffectDone(key, text)
+                    if (prior == null) text else Idempotency.retryNotice() + "\n" + text
+                }
+            }
+        } else {
+            raw = runTool(name, args)
+        }
+        return ToolResult.normalize(name, raw, tools.sandboxDir(), "run${runId}_s$step")
+    }
+
+    private fun runTool(name: String, args: JSONObject): String =
+        try { tools.execute(name, args) } catch (e: Throwable) { "工具异常：${e.message ?: e.javaClass.simpleName}" }
+
+    /** 轻量路由档：不注入工具说明，一轮直接回答（闲聊、解释、翻译） */
+    fun runQuick(
+        cfg: ModelConfig,
+        convId: Long,
+        userText: String,
+        imageDataUrl: String?,
+        listener: AgentListener,
+        streaming: Boolean = false
+    ): Boolean {
+        val runId = db.startRun(convId, 0L, "quick", userText, imageDataUrl, 1)
+        val msgs = mutableListOf<ChatMessage>()
+        msgs.add(ChatMessage("system", quickSystemPrompt()))
+        db.addMessage(convId, "user", userText)
+        msgs.addAll(ConversationMemory.buildMessages(db, convId))
+        if (imageDataUrl != null) {
+            for (i in msgs.indices.reversed()) {
+                if (msgs[i].role == "user") { msgs[i] = ChatMessage("user", msgs[i].text, imageDataUrl); break }
+            }
+        }
+        val res = if (streaming) {
+            client.chatStream(cfg, msgs, imageDataUrl != null) { listener.onAssistantDelta(it) }
+        } else {
+            client.chat(cfg, msgs, imageDataUrl != null)
+        }
+        if (res is LlmResult.Failure) {
+            db.finishRun(runId, Workflow.FAILED, res.message.take(200))
+            listener.onError(res.message)
+            return false
+        }
+        val text = (res as LlmResult.Success).text.trim()
+        if (text.isBlank()) {
+            db.finishRun(runId, Workflow.FAILED, "空回复")
+            listener.onError("模型没有返回内容，请重试")
+            return false
+        }
+        db.addMessage(convId, "assistant", text)
+        db.addTaskRecord(0L, userText, "", text)
+        db.finishRun(runId, Workflow.DONE)
+        listener.onAssistant(text)
+        MemoryExtractor.extract(db, userText, text, cfg, client)
+        ConversationMemory.maybeCompressAsync(db, convId, cfg, client)
+        return true
+    }
+
+    /** 轻量档用的提示词：不带工具清单和任务清单，省 token 也省时延 */
+    private fun quickSystemPrompt(): String {
+        val sb = StringBuilder(Prompts.BASE.substringBefore("工具调用协议"))
+        db.currentPrompt("persona")?.takeIf { it.isNotBlank() }?.let {
+            sb.append("\n\n用户认可的人格补充规则：\n").append(it)
+        }
+        val mem = db.topMemories(6)
+        if (mem.isNotEmpty()) {
+            sb.append("\n\n关于用户的已知信息（按需使用）：\n")
+            mem.forEach { sb.append("- [${it.kind}] ${it.text}\n") }
+        }
+        sb.append("\n\n直接回答，不要输出任何 JSON 或工具调用。如果用户其实是要你办事（查数据、动手机、建任务），先说一句「这个需要我来操作」，然后给出你能做的下一步。")
+        return sb.toString()
     }
 
     private fun maybeEvolve(cfg: ModelConfig, convId: Long) {

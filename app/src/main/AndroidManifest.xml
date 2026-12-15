@@ -82,6 +82,10 @@
             android:name=".platform.TaskAlarmReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".platform.MonitorAlarmReceiver"
+            android:exported="false" />
+
         <service
             android:name=".platform.NotificationRelayService"
             android:exported="false"

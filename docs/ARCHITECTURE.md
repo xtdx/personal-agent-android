@@ -69,7 +69,7 @@ run_steps(id, run_id, idx, role, content, created_at)
 
 判定规则在 `core/agent/Workflow.kt`（纯函数，JVM 可测），执行编排在 `platform/AgentApplication.kt`。
 
-## 4. 数据模型（SQLite，v9）
+## 4. 数据模型（SQLite，v11）
 
 | 表 | 关键字段 | 用途 |
 |---|---|---|
@@ -87,6 +87,8 @@ run_steps(id, run_id, idx, role, content, created_at)
 | summaries | conversation_id, content, upto_id | 超长对话的滚动摘要 |
 | runs | status, step, budget, attempt, updated_at | 一轮执行的持久化记录（durable run） |
 | run_steps | run_id, idx, role, content | 该轮每一步的上下文快照，用于断点续跑 |
+| side_effects | key, tool, status, attempts, result | 副作用幂等：同一轮同一动作只发一次 |
+| monitors | url, path, op, value, interval_min, last_hash, last_hit, hits | 条件监控：脚本轮询，命中才唤醒 Agent |
 
 ## 5. 工具系统
 
@@ -94,6 +96,13 @@ run_steps(id, run_id, idx, role, content, created_at)
 - **tier 1（扩展）**：只给名称，模型先 `tool_load` 取参数，减少上下文占用。
 - **动态工具**：技能可声明 HTTP / Shell 工具，运行时并入 `dynamicSpecs()`。
 - **确认闸门**：`fs_write`、`shell`、`sms_send`、`mail_send`、`wechat_send`、`calendar_create`、`alarm_create`、`alarm_delete`、`request_permission`。无界面即拒绝，超时 120s 拒绝；后台任务需 `allow_write` 才在该线程内预授权。
+- **副作用幂等**：`Idempotency.GUARDED` 里的工具按 `sha256(runId|tool|排序后的参数)` 建键。已 `done` → 复用结果不再执行；`started` 中断 → 允许带提示重试一次；尝试满 2 次 → 拒绝并交回用户。解决断点续跑、超时重试重复发短信的问题。
+- **结果归一化**：所有工具返回值过 `ToolResult.normalize` —— 短句按开头 12 字判定失败，空结果标〔无结果〕，超 1600 字符写入 `tool-results/<run>_<step>_<tool>.txt` 并只回预览+路径，避免长网页撑满上下文。
+
+## 5.1 意图路由与条件监控
+
+- **轻量路由**（`IntentRouter`）：含动作词或带附件 → 完整工具循环；纯问答/致意/翻译 → `runQuick`，只带基础人格+记忆+最近对话，不注入工具与任务清单，也跳过任务对账（对账本身要调模型）。拿不准一律走完整循环。
+- **条件监控**（`monitors` + `MonitorEngine`）：取数与判断在脚本层，`Monitor.evaluate` 支持 JSON 路径阈值与整页哈希变化；命中后建一条 `proactive` 任务走统一队列，6 小时冷却；`MonitorScheduler` 独立请求码排 AlarmManager，开机与进程启动都重新挂上。
 
 ## 6. 超长历史压缩
 
